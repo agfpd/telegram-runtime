@@ -8,6 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Granular history begins at the initial public release (0.16.5); earlier work
 predates the public repository.
 
+## [0.29.2] - 2026-12-13
+
+### Fixed
+
+- Telegram Activity omits direct native shell invocations of iapeer
+  `self-fresh` in Claude, Codex and OpenCode. It still shows neighboring
+  work and delivers ordinary messages containing that phrase unchanged.
+  The filter uses the structured shell invocation, not the tool description
+  or chat text; wrappers and compound commands are not filtered.
+
 ## [0.29.1] - 2026-11-12
 
 ### Fixed
