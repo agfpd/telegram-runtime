@@ -131,3 +131,53 @@ are not filtered. A/B proves a real eager call and neighboring work for
 Claude and Codex; parking remains a genuine quiet-session CLI test and
 the native park gesture is covered at the parser boundary. OpenCode
 classification is unit-only; no external Telegram was contacted.
+
+## OpenCode 1.19.3: Telegram A/B and both continuity modes
+
+Run the OpenCode variant of the same harness. It reads real user-role and Bash
+records from the core-owned native journal, joins them by launch/session/message
+ID, and checks those IDs against the core's three custody receipts (original,
+continuation and first ordinary message after park). It drives the real
+native Bash tool through the OpenAI-compatible loopback model server; the
+Bot API fixture and security boundary are unchanged. The parked CLI is called
+with the real idle hosting's token, not as a native model tool during a busy
+turn. An outstanding native turn is deliberately not treated as idle.
+
+From the Telegram repository, with the amended harness in the working tree
+and a seed directory containing only OpenCode 1.19.3 plugin dependencies
+(`package.json`, `package-lock.json`, `node_modules`; other files there
+are not read/copied by the harness):
+
+```bash
+set -euo pipefail
+scratch=$(mktemp -d /tmp/tg-oc.XXXXXX)
+trap 'rm -rf "$scratch"' EXIT
+artifacts=$(mktemp -d /tmp/telegram-opencode-evidence.XXXXXX)
+seed=/absolute/path/to/opencode-dependency-seed
+mkdir "$scratch/core" "$scratch/a" "$scratch/b"
+git -C ../iapeer archive 24de49f | tar -xf - -C "$scratch/core"
+git archive 428f063 | tar -xf - -C "$scratch/a"
+git archive e02b6b1 | tar -xf - -C "$scratch/b"
+for dir in core a b; do
+  (cd "$scratch/$dir" && bun install --frozen-lockfile --ignore-scripts)
+done
+(cd "$scratch/core" && bun build --compile src/cli/index.ts --outfile "$scratch/iapeer")
+codesign --force --sign - "$scratch/iapeer"
+for verdict in visible hidden; do
+  bridge=a
+  if [ "$verdict" = hidden ]; then bridge=b; fi
+  PROOF_TELEGRAM_ACTIVITY=1 PROOF_EXPECT_ACTIVITY_TRANSITION=$verdict \
+    bun scripts/proof-continuation-telegram.ts \
+    "$scratch/core" "$scratch/iapeer" "$scratch/$bridge/src/cli.ts" \
+    opencode "$(command -v opencode)" "$artifacts" "$seed"
+done
+printf 'Evidence: %s\n' "$artifacts"
+```
+
+A must show the direct Bash transition description; B must show neither that
+gesture nor the continuation header/quotation/internal acceptance text in
+the Bot API. In both, the distinct neighboring Bash activity describing a
+quotation of `self-fresh` remains visible, and the quoted substantive reply
+lands exactly once in the original bot/chat. This does not prove external
+Telegram, Web, provider judgement, ACK-cut/replay, or visibility on a
+model-initiated busy-turn park (this stand parks the native endpoint while idle).
