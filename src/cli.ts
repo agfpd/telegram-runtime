@@ -49,6 +49,7 @@ import {
   parseCallbackData,
 } from './approvalCard.ts'
 import { buildNoticeText } from './noticeCard.ts'
+import { isSessionTransitionCommand } from './sessionTransitionGesture.ts'
 import { chunkFormatted, entitiesDelivered, formatOutbound, plainFallback, type Formatted, type OutEntity } from './outboundFormat.ts'
 // NAME_RE / RUNTIME / IAPEER_DIR / PEER_PROFILE_FILE are the shared ecosystem
 // contract values — single source of truth in constants.ts (the sibling contract
@@ -1905,6 +1906,7 @@ export function claudeLineEvents(
     if (c && c.type === 'tool_use' && typeof c.name === 'string') {
       const target = typeof c.input?.personality === 'string' ? c.input.personality : undefined
       if (hideSendGesture(c.name, target, isOperator)) continue // operator-bound send (v0.8.1/.2)
+      if (c.name === 'Bash' && isSessionTransitionCommand(c.input?.command)) continue
       const label = toolLabel(c.name, c.input)
       out.push(label ? { tool: shortToolName(c.name), label } : { tool: shortToolName(c.name) })
     }
@@ -1928,16 +1930,19 @@ export function claudeContextTokens(obj: unknown): number | null {
   return total > 0 ? total : null
 }
 
-function codexCallLabel(name: string, args: unknown): string | undefined {
+function codexCallLabel(name: string, args: unknown): string | null | undefined {
   if (typeof args !== 'string' || !args) return undefined
   let parsed: Record<string, unknown>
   try {
-    parsed = JSON.parse(args) as Record<string, unknown>
+    const value = JSON.parse(args)
+    if (!value || typeof value !== 'object') return undefined
+    parsed = value
   } catch {
     return undefined
   }
   const cmd = parsed.cmd ?? parsed.command
   if ((name === 'exec_command' || name === 'shell' || name === 'bash') && typeof cmd === 'string') {
+    if (isSessionTransitionCommand(cmd)) return null
     return oneLine(cmd.trim().split(/\s+/)[0] ?? '')
   }
   const fp = parsed.file_path ?? parsed.path
@@ -1965,6 +1970,7 @@ export function codexLineEvents(
       return [{ tool: 'send_to_peer', label: target }] // agent→agent — keep, label = target
     }
     const label = codexCallLabel(p.name, p.arguments)
+    if (label === null) return []
     const tool = shortToolName(p.name)
     return [label ? { tool, label } : { tool }]
   }
@@ -2332,6 +2338,7 @@ export function createOpencodeJournalParser(
         const target = typeof input?.personality === 'string' ? input.personality : undefined
         if (hideSendGesture(tool, target, isOperator)) return []
       }
+      if (part.tool === 'bash' && isSessionTransitionCommand(input?.command)) return []
       const label = opencodeToolLabel(tool, input)
       return [label ? { tool, label } : { tool }]
     },
