@@ -8,6 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Granular history begins at the initial public release (0.16.5); earlier work
 predates the public repository.
 
+## [0.30.0] - 2026-12-14
+
+### Added
+
+- Opt-in assessment v1 support for Claude, Codex and OpenCode. Telegram
+  distinguishes native maintenance turns from ordinary conversation when
+  refreshing typing and Activity. Quoted markers in messages are not commands.
+- When enabled by the host, owner input is recorded before routing or media
+  processing. A timestamp-only heartbeat and a local Unix socket let the core
+  check observation health. Installing this version does not enable assessments.
+
 ## [0.29.2] - 2026-12-13
 
 ### Fixed
