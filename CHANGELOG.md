@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Granular history begins at the initial public release (0.16.5); earlier work
 predates the public repository.
 
+## [0.31.1] - 2026-12-14
+
+### Fixed
+
+- Restore the assessment live probe after a hard restart when Bun on macOS
+  reports an abandoned Unix socket as ENOENT. Preserve owner activity timestamps
+  and protect live or replaced endpoints during recovery and shutdown.
+  The socket directory must support hard links to Unix sockets.
+
 ## [0.31.0] - 2026-12-14
 
 ### Added
