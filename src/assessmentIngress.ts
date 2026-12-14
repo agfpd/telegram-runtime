@@ -1,6 +1,6 @@
-import { randomUUID } from 'crypto'
+import { randomBytes, randomUUID } from 'crypto'
 import { createConnection, createServer, type Server } from 'node:net'
-import { chmodSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'fs'
+import { type Stats, chmodSync, linkSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'fs'
 import { join } from 'path'
 
 export function assessmentDir(root: string): string {
@@ -20,6 +20,25 @@ function timestamp(value: unknown): number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : 0
 }
 
+// There is no conditional unlink(2). Recheck the probed inode before
+// moving it and again in quarantine, including on graceful shutdown.
+function retireSocket(path: string, old: Stats): boolean {
+  const same = (cur: Stats) =>
+    cur.isSocket() && cur.uid === old.uid && cur.dev === old.dev && cur.ino === old.ino &&
+    cur.birthtimeMs === old.birthtimeMs
+  if (!same(lstatSync(path))) return false
+  const retired = path + '.' + randomUUID()
+  renameSync(path, retired)
+  if (!same(lstatSync(retired))) {
+    // Restore without clobbering another arrival. Even if link fails,
+    // the displaced inode survives under its unique quarantine name.
+    linkSync(retired, path)
+    return false
+  }
+  unlinkSync(retired)
+  return true
+}
+
 // One instance for the whole bridge, not one per bot/generation. The network
 // boundary sees the entire batch before grammY awaits even its first handler.
 export class AssessmentIngress {
@@ -34,6 +53,7 @@ export class AssessmentIngress {
   private stopped = false
   private server?: Server
   private probing = false
+  private bound?: Stats
 
   constructor(
     private dir: string,
@@ -71,6 +91,9 @@ export class AssessmentIngress {
   stop(): void {
     if (this.stopped) return
     this.stopped = true
+    try {
+      if (this.bound) retireSocket(join(this.dir, 'telegram.sock'), this.bound)
+    } catch { /* Missing or displaced endpoint. */ }
     try {
       this.server?.close()
     } catch {}
@@ -157,17 +180,22 @@ export class AssessmentIngress {
         // replacement that appeared while the probe was in flight.
         const probe = createConnection(path)
         this.probing = true
-        probe.setTimeout(1000, () => probe.destroy())
-        probe.once('connect', () => probe.destroy())
+        let inconclusive = false
+        const leaveAlone = () => {
+          inconclusive = true
+          probe.destroy()
+        }
+        probe.setTimeout(1000, leaveAlone)
+        probe.once('connect', leaveAlone)
         probe.once('close', () => {
           this.probing = false
         })
         probe.once('error', (err: NodeJS.ErrnoException) => {
-          if (this.stopped || err.code !== 'ECONNREFUSED') return
+          // Bun on macOS reports ENOENT on connect to a socket left by SIGKILL.
+          // An absent path is not evidence: require the very same owned socket.
+          if (this.stopped || inconclusive || (err.code !== 'ECONNREFUSED' && err.code !== 'ENOENT')) return
           try {
-            const cur = lstatSync(path)
-            if (old.dev !== cur.dev || old.ino !== cur.ino || !cur.isSocket()) return
-            unlinkSync(path)
+            if (!retireSocket(path, old)) return
             this.probing = false
             this.listen()
           } catch {
@@ -220,10 +248,18 @@ export class AssessmentIngress {
       })
       const mask = process.umask(0o177)
       try {
-        server.listen(path, () => {
+        // Bun unlinks the original listen path on close even if its inode
+        // was replaced. Bind a private name no longer than telegram.sock,
+        // then publish without overwriting a concurrent listener.
+        const staging = join(this.dir, '.' + randomBytes(9).toString('base64url'))
+        server.listen(staging, () => {
           if (this.stopped) return
           try {
-            chmodSync(path, 0o600)
+            chmodSync(staging, 0o600)
+            const bound = lstatSync(staging)
+            linkSync(staging, path)
+            this.bound = bound
+            unlinkSync(staging)
             ready = true
           } catch {
             server.close()

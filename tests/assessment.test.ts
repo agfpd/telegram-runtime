@@ -1,6 +1,6 @@
-import { createConnection } from 'node:net'
+import { createConnection, createServer } from 'node:net'
 import { expect, test } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, symlinkSync, lstatSync, rmSync, statSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { tmpdir } from 'os'
 import { assessmentId, AssessmentActivity } from '../src/assessmentActivity.ts'
@@ -346,5 +346,83 @@ test('binding during a partial marker leaves it in the tail; no artificial LF ac
     expect(g.seed(statSync(file).size)).toBe(3)
   } finally {
     rmSync(dir, { recursive: true })
+  }
+})
+
+test('ingress never replaces a regular file or symlink at the listener path', async () => {
+  for (const link of [false, true]) {
+    const dir = mkdtempSync('/tmp/tg-nonsock-')
+    const path = join(dir, 'telegram.sock')
+    enable(dir)
+    writeFileSync(link ? path + '.target' : path, 'reserved')
+    if (link) symlinkSync(path + '.target', path)
+    const ino = lstatSync(path).ino
+    const writer = new AssessmentIngress(dir, new Set(['a']), '42', () => 'peer')
+    try {
+      await Bun.sleep(50)
+      expect(lstatSync(path).ino).toBe(ino)
+      expect(readFileSync(path, 'utf8')).toBe('reserved')
+    } finally {
+      writer.stop()
+      rmSync(dir, { recursive: true })
+    }
+  }
+})
+
+for (const replace of [false, true]) {
+  test(replace ? 'replacement socket wins during stale probe' : 'active foreign listener stays bound', async () => {
+    const dir = mkdtempSync('/tmp/tg-live-')
+    const path = join(dir, 'telegram.sock')
+    enable(dir)
+    const live = replace ? path + '.new' : path
+    const server = createServer(client => client.end('foreign'))
+    await new Promise<void>(resolve => server.listen(live, resolve))
+    const ino = statSync(live).ino
+    if (replace) {
+      // SIGKILL leaves a real stale endpoint. Queue the failed connect,
+      // then replace its inode before the async error callback can run.
+      const proc = Bun.spawn([process.execPath, '-e',
+        "require('net').createServer().listen(process.argv[1],()=>process.kill(process.pid,'SIGKILL'))", path],
+        { stdout: 'ignore', stderr: 'ignore' })
+      await proc.exited
+      expect(statSync(path).isSocket()).toBe(true)
+      expect(statSync(path).ino).not.toBe(ino)
+    }
+    const writer = new AssessmentIngress(dir, new Set(['a']), '42', () => 'peer')
+    try {
+      if (replace) renameSync(live, path)
+      await Bun.sleep(80)
+      expect(statSync(path).ino).toBe(ino)
+      const reply = await new Promise<string>((resolve, reject) => {
+        const c = createConnection(path)
+        c.setTimeout(1000, () => c.destroy(Error('timeout')))
+        c.on('error', reject)
+        c.once('data', chunk => { resolve(chunk.toString()); c.destroy() })
+      })
+      expect(reply).toBe('foreign')
+    } finally {
+      writer.stop()
+      server.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+}
+
+test('stopping an incumbent cannot unlink a replacement at its old path', async () => {
+  const dir = mkdtempSync('/tmp/tg-displaced-')
+  const path = join(dir, 'telegram.sock')
+  enable(dir)
+  const writer = new AssessmentIngress(dir, new Set(['a']), '42', () => 'peer')
+  try {
+    await Bun.sleep(50)
+    expect(lstatSync(path).isSocket()).toBe(true)
+    renameSync(path, path + '.old')
+    writeFileSync(path, 'keep')
+    writer.stop()
+    await Bun.sleep(50)
+    expect(readFileSync(path, 'utf8')).toBe('keep')
+  } finally {
+    writer.stop()
+    rmSync(dir, { recursive: true, force: true })
   }
 })
