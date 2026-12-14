@@ -6,8 +6,8 @@
 //     render a card (U3 handler); `approval-resolved` (from ANY face — Telegram button,
 //     CLI, tray, timeout) → edit that card to its outcome.
 //   • src="notices" (docs/19) — the notice board. `notice-raised` → tell the owner a peer
-//     went mute. Ordinary notices are one-shot. Only notifier-undelivered has
-//     stable ids across restarts and revisioned edits, including recovery.
+//     went mute. Ordinary notices are one-shot. Infrastructure notices have
+//     stable ids across restarts and support revisioned edits, including recovery.
 //
 // The surfaces are INDEPENDENTLY gated (`approval` / `notice` handler sets, either may be
 // absent) but deliberately share this connection and its reconnect/backoff loop: they are

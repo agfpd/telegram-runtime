@@ -28,6 +28,10 @@ in-process. No fake clock: the missed event waits for the real 60 s reconcile.
   Restart and a newer revision must not cause another send. A missed audit
   gap gets one fixed message despite burst/restart. Both versions retain
   legacy one-shot peer-mute routing and history suppression.
+* A monitor-silent incident is an independent ms-UUID. Duplicate hints
+  produce one fixed warning. After restart the restored snapshot edits that
+  same message; a subsequent restart cannot re-send it. No watchdog file
+  access or source-event replay is performed by the bridge.
 * `unclassified` is part of the four counts, not another outcome. Expiry is
   not acceptance. Missing rows do not imply recovery. No unbound terminal
   incident creates a push. Bound incidents can change again at higher revisions.
@@ -53,3 +57,12 @@ only against the pinned message; not-modified confirms convergence. A deleted or
 uneditable message is not recreated. Correctness requires a retained board row
 for reconciliation (terminal TTL: one day), stable route, intact local storage
 and one active writer. No read receipt or atomic cross-system commit is implied.
+
+## Combined live Fleet proof
+
+The coordinator launches `bun scripts/proof-notifier-live.ts http://127.0.0.1:PORT /absolute/sandbox --monitor`
+with a private directory. This companion starts only the Telegram bridge
+and loopback Bot API. It records the two notifier revisions, a gap, and
+monitor silent/restored. It requires a bridge restart after revision 1,
+a Fleet reconnect and GET, and exactly five calls: three sends, two edits.
+Omit `--monitor` for the original notifier + gap protocol.

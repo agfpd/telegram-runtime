@@ -5,17 +5,21 @@ import { join } from 'path'
 import type { FleetNotice } from './fleetClient.ts'
 
 const NOTIFIER_KIND = 'notifier-undelivered'
+const MONITOR_KIND = 'monitor-silent'
 const GAP_KIND = 'delivery-audit-gap'
-export const incidentId = /^(?:nu|gap)-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/
+export const incidentId = /^(?:nu|gap|ms)-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/
 
 export function isInfrastructure(item: FleetNotice): boolean {
-  return item.kind === NOTIFIER_KIND || item.kind === GAP_KIND || incidentId.test(item.id)
+  return (
+    item.kind === NOTIFIER_KIND || item.kind === GAP_KIND || item.kind === MONITOR_KIND || incidentId.test(item.id)
+  )
 }
 
 type Counts = { waiting: number; unknown: number; expired: number; accepted: number }
 export type Incident =
   | { id: string; revision: number; gap?: false; recovered: boolean; counts: Counts; unclassified?: number }
   | { id: string; revision: 1; gap: true }
+  | { id: string; revision: 1 | 2; monitor: true; recovered: boolean }
 
 // Project rather than spread. Neither arbitrary summary/content nor extension
 // fields (including extra keys inside counts) may reach Telegram or storage.
@@ -29,6 +33,14 @@ export function incidentOf(item: FleetNotice): Incident | null {
   )
     return null
   const { id, revision, recovered, counts, unclassified } = item
+  if (
+    item.kind === MONITOR_KIND &&
+    id.startsWith('ms-') &&
+    item.errorType === 'monitor_silent' &&
+    (revision === 1 || revision === 2) &&
+    recovered === (revision === 2)
+  )
+    return { id, revision, monitor: true, recovered }
   if (item.kind === GAP_KIND && id.startsWith('gap-') && item.errorType === 'audit_gap' && revision === 1)
     return { id, revision, gap: true }
   if (item.kind !== NOTIFIER_KIND || !id.startsWith('nu-') || item.errorType !== 'undelivered') return null
@@ -61,10 +73,15 @@ export function incidentOf(item: FleetNotice): Incident | null {
 }
 
 function open(item: Incident): boolean {
+  if ('monitor' in item) return !item.recovered
   return item.gap || item.counts.waiting > 0 || item.counts.unknown > 0
 }
 
 export function renderIncident(item: Incident): string {
+  if ('monitor' in item)
+    return item.recovered
+      ? 'Журнал iapeer-monitor снова обновляется'
+      : 'Журнал iapeer-monitor не обновляется более 10 минут или недоступен'
   if (item.gap) return 'Пробел в журнале доставки сигналов. Данные о доставке могут быть неполными.'
   const title = item.recovered
     ? 'Доставка восстановлена: все сигналы приняты.'

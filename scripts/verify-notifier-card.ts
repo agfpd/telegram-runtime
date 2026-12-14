@@ -259,6 +259,26 @@ async function verify(cli: string, before: boolean) {
       hint(gap)
       await Bun.sleep(400)
       assert.equal(api.length, 6, 'gap notice duplicated on restart')
+      const ms = 'ms-0763ce89-5113-4a2d-b1ab-f8b2bcaf3318'
+      const silent = { ...fields, id: ms, kind: 'monitor-silent', errorType: 'monitor_silent', recovered: false }
+      board.push(silent)
+      for (let i = 0; i < 20; i++) hint(ms)
+      await until('monitor silent', () => api.length === 7)
+      assert.equal(api[6]!.text, 'Журнал iapeer-monitor не обновляется более 10 минут или недоступен')
+      await until('silent receipt', () => readFileSync(join(home, 'bridge-6.log'), 'utf8').includes(ms))
+      await stop()
+      board[board.length - 1] = { ...silent, revision: 2, recovered: true, expiresMs: Date.now() + 86400000 }
+      await boot()
+      await until('monitor restored', () => api.length === 8)
+      assert.equal(api[7]!.method, 'editMessageText')
+      assert.equal(api[7]!.message, api[6]!.message)
+      assert.equal(api[7]!.text, 'Журнал iapeer-monitor снова обновляется')
+      await until('restored receipt', () => readFileSync(join(home, 'bridge-7.log'), 'utf8').includes(ms))
+      await stop()
+      await boot()
+      hint(ms)
+      await Bun.sleep(400)
+      assert.equal(api.length, 8, 'monitor duplicate after restore')
       assert(!JSON.stringify(api).includes(fixture))
     }
     // Ordinary notices retain the existing one-shot and history semantics.

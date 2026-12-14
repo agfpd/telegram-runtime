@@ -333,3 +333,45 @@ test('unclassified is a subset: a cause-only change edits the same card and cann
     s.close()
   }
 })
+
+test('monitor-silent: only two legal states, static text, no restored-only push or duplicate on restart', async () => {
+  const { counts, ...raw } = notice(1)
+  const silent = {
+    ...raw,
+    id: id.replace('nu-', 'ms-'),
+    kind: 'monitor-silent',
+    errorType: 'monitor_silent',
+    recovered: false,
+  }
+  const restored = { ...silent, revision: 2, recovered: true }
+  for (const delta of [
+    { revision: 3 },
+    { revision: 2 },
+    { recovered: true },
+    { errorType: 'undelivered' },
+    { id },
+  ]) {
+    expect(incidentOf({ ...silent, ...delta })).toBeNull()
+  }
+  const s = stand()
+  try {
+    s.offer(incidentOf({ ...restored, id: restored.id.replace('f04a', 'a04a') })!)
+    expect(s.calls).toHaveLength(0)
+    s.offer(incidentOf(silent)!)
+    await wait()
+    s.restart()
+    s.offer(incidentOf(silent)!)
+    s.offer(incidentOf(restored)!)
+    await wait()
+    s.restart()
+    s.offer(incidentOf(silent)!)
+    s.offer(incidentOf(restored)!)
+    await wait()
+    expect(s.calls).toEqual([
+      'send Журнал iapeer-monitor не обновляется более 10 минут или недоступен',
+      'edit 123 Журнал iapeer-monitor снова обновляется',
+    ])
+  } finally {
+    s.close()
+  }
+})

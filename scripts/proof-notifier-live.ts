@@ -1,11 +1,12 @@
-// bun scripts/proof-notifier-live.ts http://127.0.0.1:PORT /absolute/sandbox
+// bun scripts/proof-notifier-live.ts http://127.0.0.1:PORT /absolute/sandbox [--monitor]
 // Fleet is provided by the coordinator. Only the Bot API is simulated here.
 import { strict as assert } from 'node:assert'
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname, isAbsolute, join } from 'node:path'
 import { renderIncident } from '../src/notifierCard.ts'
 
-const [url, dir] = process.argv.slice(2)
+const [url, dir, mode] = process.argv.slice(2)
+const monitor = mode === '--monitor'
 assert(
   dir && isAbsolute(dir) && /^http:\/\/127\.0\.0\.1:[0-9]+\/?$/.test(url!),
   'loopback Fleet URL + absolute sandbox path required',
@@ -168,6 +169,18 @@ function observation(n: 1 | 2 | 'gap') {
   if (!call) return
   return { ...receipt, ...call, receiptTime: receipt.ts }
 }
+function watchdog(revision: 1 | 2) {
+  const receipt = receipts().find((r) => r.id.startsWith('ms-') && r.revision === revision)
+  if (!receipt) return
+  const expected =
+    revision === 1
+      ? 'Журнал iapeer-monitor не обновляется более 10 минут или недоступен'
+      : 'Журнал iapeer-monitor снова обновляется'
+  const call = calls.find(
+    (c) => c.text === expected && c.method === (revision === 1 ? 'sendMessage' : 'editMessageText'),
+  )
+  if (call) return { ...receipt, ...call, receiptTime: receipt.ts }
+}
 const result = () => ({ pids, polls, calls, receipts: receipts(), fleet: trace() })
 for (const sig of ['SIGINT', 'SIGTERM'] as const)
   process.once(sig, () => {
@@ -188,6 +201,18 @@ try {
       mark(String(n), observation(n)!)
     }),
   )
+  if (monitor) {
+    await until('monitor-silent rev1', () => !!watchdog(1))
+    mark('silent', watchdog(1)!)
+    await until('monitor-silent rev2', () => !!watchdog(2))
+    const silent = watchdog(1)!,
+      restored = watchdog(2)!
+    assert.equal(silent.id, restored.id)
+    assert.equal(silent.message_id, restored.message_id)
+    assert.notEqual(silent.message_id, observation(1)!.message_id)
+    assert.notEqual(silent.message_id, observation('gap')!.message_id)
+    mark('restored', restored)
+  }
   await until('done', () => existsSync(join(dir, 'done')))
   assert(existsSync(join(dir, 'restarted')))
   const first = observation(1)!,
@@ -196,8 +221,8 @@ try {
   assert.equal(first.id, second.id)
   assert.equal(first.message_id, second.message_id)
   assert.notEqual(first.message_id, gap.message_id)
-  assert.equal(calls.length, 3)
-  assert.equal(receipts().length, 3)
+  assert.equal(calls.length, monitor ? 5 : 3)
+  assert.equal(receipts().length, monitor ? 5 : 3)
   const connected = trace().filter((r) => r.pid === pids[1] && r.path === '/fleet/v1/events' && r.status === 200)
   assert(connected.length >= 2, 'did not reconnect to Fleet after restart')
   assert(
