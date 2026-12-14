@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Granular history begins at the initial public release (0.16.5); earlier work
 predates the public repository.
 
+## [0.31.0] - 2026-12-14
+
+### Added
+
+- The service bot edits one persistent card per delivery incident or monitor
+  outage, including recovery. An audit gap gets a separate one-time notice.
+  Requires a daemon that emits these notices; older peer-mute notices are unchanged.
+
 ## [0.30.0] - 2026-12-14
 
 ### Added

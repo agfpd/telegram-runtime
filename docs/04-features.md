@@ -76,3 +76,18 @@ Unlike a card, a notice has **no buttons**. It is information, not a request: th
 **When the runtime states no reset time, the message says so plainly** rather than guessing. Claude, for one, never says when a per-model bucket lifts — and the 5h/7d reset shown in the statusline belongs to a *different* limit, so substituting it would be a confident lie. An absent field always means "the runtime did not say", never "there is no limit".
 
 The feature is inert against a daemon that does not serve the notice board, and can be switched off with `TELEGRAM_NOTICES=0` — independently of approvals, since silencing cards must never silence mute reporting.
+
+## Incident cards
+
+With notices enabled, the service bot (`role=approval`) edits one message per
+delivery incident or monitor outage. Delivery counts distinguish waiting, unknown,
+expired and accepted. Unclassified cases are a subset, not an extra outcome.
+Acceptance does not prove execution. A gap in the delivery audit gets a separate
+one-time warning. Cards never trigger retries or wake agents.
+
+The bridge checks the board on reconnect and every minute. Only a higher revision
+updates a card; disappearance does not mean recovery. Keep
+`<IAPEER_ROOT>/state/telegram/notifier-cards.sqlite` across restarts and rollbacks.
+If Telegram may have accepted the initial send but the bridge lost its receipt,
+the bridge will not resend blindly. A card may therefore be missing or stale.
+On core 0.4.175 these new notices are absent. Existing mute notices are unchanged.
