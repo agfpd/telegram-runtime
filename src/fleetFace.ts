@@ -6,9 +6,8 @@
 //     render a card (U3 handler); `approval-resolved` (from ANY face — Telegram button,
 //     CLI, tray, timeout) → edit that card to its outcome.
 //   • src="notices" (docs/19) — the notice board. `notice-raised` → tell the owner a peer
-//     went mute. ONE-WAY: rendered and done. There is no resolve, no card edit, no
-//     lifecycle; a notice simply expires out of the board on its TTL, and the message the
-//     owner already has stays true (it says what happened, not what is).
+//     went mute. Ordinary notices are one-shot. Only notifier-undelivered has
+//     stable ids across restarts and revisioned edits, including recovery.
 //
 // The surfaces are INDEPENDENTLY gated (`approval` / `notice` handler sets, either may be
 // absent) but deliberately share this connection and its reconnect/backoff loop: they are
@@ -30,6 +29,7 @@
 // safe deny in the daemon. Likewise it never judges a notice: it renders what the board
 // says and never fills a blank in.
 
+import { incidentId, incidentOf, isInfrastructure, type Incident } from './notifierCard.ts'
 import {
   getApproval,
   getNotice,
@@ -84,6 +84,9 @@ export interface NoticeFaceHandlers {
   /** A notice with its full `content` + `count` — tell the owner. At-most-once per id
    *  within a board lifetime, so the handler need not guard re-sends. */
   onNotice: (item: FleetNotice) => void | Promise<void>
+  /** Stable infrastructure ids have a durable guard separate from the legacy board. */
+  onIncident?: (item: Incident) => void
+  stopIncidents?: () => void
 }
 
 export interface ApprovalResolvedInfo {
@@ -181,6 +184,7 @@ export class FleetFace {
    *  id leaves the board, which is what keeps docs/19 obligation 5 (ids are NOT stable
    *  across a daemon restart) from silently swallowing a re-issued `n1`. */
   private readonly noticed = new Set<string>()
+  private readonly incidentHints = new Map<string, {timer?: ReturnType<typeof setTimeout>; dirty: boolean}>()
   /** This face's own start, the history/news watershed for docs/19 obligation 6. */
   private readonly startedMs: number
   private controller: AbortController | null = null
@@ -248,13 +252,16 @@ export class FleetFace {
     // any other ev under src=approvals → ignored (forward-compat)
   }
 
-  /** `notice-raised` is the only event the board emits: a repeat detection of a live
+  /** For legacy one-shot notices, a repeat detection of a live
    *  notice bumps count/lastMs in the daemon WITHOUT a new event (docs/19 §5), so there is
    *  nothing here to de-spam — the dedup already happened upstream and re-implementing it
    *  would only risk double-counting. */
   private async ingestNotice(data: FleetEventData): Promise<void> {
     if (!this.notice || !data.id) return
-    if (data.ev === 'notice-raised') await this.showNotice(data.id)
+    if (data.ev === 'notice-raised') {
+      if (incidentId.test(data.id)) this.hintIncident(data.id)
+      else await this.showNotice(data.id)
+    }
     // any other ev under src=notices → ignored (forward-compat)
   }
 
@@ -281,6 +288,40 @@ export class FleetFace {
     })
   }
 
+  // Hints contain no trusted aggregates. Collapse a burst into one GET plus
+  // a trailing read if another hint arrived while the request was in flight.
+  private hintIncident(id: string): void {
+    if (!this.notice?.onIncident) return
+    const existing = this.incidentHints.get(id)
+    if (existing) {
+      if (!existing.timer) existing.dirty = true
+      return
+    }
+    const slot: {timer?: ReturnType<typeof setTimeout>; dirty: boolean} = {dirty: false}
+    this.incidentHints.set(id, slot)
+    slot.timer = setTimeout(async () => {
+      slot.timer = undefined
+      try {
+        const item = await getNotice(this.base, id, this.deps)
+        if (item?.id === id && this.incidentHints.get(id) === slot) this.incident(item)
+      } catch {
+        this.log('notice.face.incident-read-error', {id})
+      } finally {
+        if (this.incidentHints.get(id) === slot) {
+          this.incidentHints.delete(id)
+          if (slot.dirty) this.hintIncident(id)
+        }
+      }
+    }, 150)
+    slot.timer.unref()
+  }
+
+  private incident(item: FleetNotice): void {
+    const safe = incidentOf(item)
+    if (safe) this.notice?.onIncident?.(safe)
+    else this.log('notice.face.invalid-incident')
+  }
+
   /** Fetch the full notice and tell the owner, once per id. Shared by the live stream and
    *  reconcile. A 404 (TTL passed between hint and GET) is a benign skip. */
   private async showNotice(id: string): Promise<void> {
@@ -299,6 +340,7 @@ export class FleetFace {
       this.log('notice.face.notice.gone', { id }) // 404 — TTL passed
       return
     }
+    if (isInfrastructure(item)) return // malformed stable id: never render arbitrary content
     // The same history watershed as reconcile. A live event (replay=0) is news by
     // construction, so this should never fire here — it is applied anyway so ONE rule
     // decides delivery on BOTH paths and no future replay/backfill can sneak history in.
@@ -378,6 +420,10 @@ export class FleetFace {
     const ids = new Set(live.map(n => n.id))
     const seeded: string[] = []
     for (const item of live) {
+      if (isInfrastructure(item)) {
+        this.incident(item)
+        continue
+      }
       if (this.noticed.has(item.id)) continue
       this.noticed.add(item.id)
       if (this.isHistory(item)) {
@@ -407,6 +453,9 @@ export class FleetFace {
   /** Stop the loop and abort the live connection. */
   stop(): void {
     this.running = false
+    for (const slot of this.incidentHints.values()) clearTimeout(slot.timer)
+    this.incidentHints.clear()
+    this.notice?.stopIncidents?.()
     if (this.reconcileTimer) clearInterval(this.reconcileTimer)
     this.reconcileTimer = null
     this.controller?.abort()

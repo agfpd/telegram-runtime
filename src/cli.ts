@@ -50,6 +50,7 @@ import {
   DENY_REASON,
   parseCallbackData,
 } from './approvalCard.ts'
+import { NotifierCards, isInfrastructure, incidentOf, renderIncident } from './notifierCard.ts'
 import { buildNoticeText } from './noticeCard.ts'
 import { isSessionTransitionCommand } from './sessionTransitionGesture.ts'
 import { chunkFormatted, entitiesDelivered, formatOutbound, plainFallback, type Formatted, type OutEntity } from './outboundFormat.ts'
@@ -3785,7 +3786,7 @@ function resolveApprovalRoute(
  *
  *  The card registry is closed over here — its `onResolved` edit is the SINGLE
  *  authoritative card edit, so a resolution from ANY channel (button, CLI, tray, timeout)
- *  converges on it. Notices have no such registry: they are never edited. */
+ *  converges on it. Revisioned notifier incidents use a separate durable registry. */
 const FACE_PROBE_TIMEOUT_MS = 2_000
 
 async function startFleetFace(ctx: RuntimeContext): Promise<FleetFace | null> {
@@ -3824,10 +3825,27 @@ async function startFleetFace(ctx: RuntimeContext): Promise<FleetFace | null> {
   if (!approvalOn && !noticesOn) return null
 
   const cards = new Map<string, ApprovalCardEntry>()
+  const incidents = new NotifierCards(join(iapeerRoot(), 'state', 'telegram'), () => {
+    // Infrastructure notices belong to the service bot, never to an agent.
+    const key = ctx.approvalBotKey
+    const bot = key && ctx.bots.get(key)
+    const account = key && ctx.credentials.get(key)?.token.split(':', 1)[0]
+    if (!bot || !account) return null
+    const chat = ctx.ownerUserId
+    return {
+      route: account + ':' + chat,
+      send: async text => (await bot.api.sendMessage(chat, text, {}, AbortSignal.timeout(OUTBOUND_SEND_TIMEOUT_MS))).message_id,
+      edit: (id, text) => bot.api.editMessageText(chat, id, text, {}, AbortSignal.timeout(OUTBOUND_SEND_TIMEOUT_MS)),
+    }
+  }, logNotice)
   const face = new FleetFace({
     base,
     log: logFleet,
-    notice: noticesOn ? { onNotice: item => sendNotice(ctx, item) } : undefined,
+    notice: noticesOn ? {
+      onNotice: item => sendNotice(ctx, item),
+      onIncident: item => incidents.observe(item),
+      stopIncidents: () => incidents.stop(),
+    } : undefined,
     approval: !approvalOn ? undefined : {
       onRequest: async item => {
         const route = resolveApprovalRoute(ctx, item.personality)
@@ -4851,7 +4869,12 @@ async function noticesCommand(args: string[]): Promise<void> {
   }
   const notices = await listNotices(base)
   if (asJson) {
-    printJson({ fleet: true, base, reachable: true, notices })
+    const safeNotices = notices.map(n => {
+      if (!isInfrastructure(n)) return n
+      const safe = incidentOf(n)
+      return safe ? {kind: n.kind, ...safe} : null
+    }).filter(Boolean)
+    printJson({ fleet: true, base, reachable: true, notices: safeNotices })
     return
   }
   if (notices.length === 0) {
@@ -4859,6 +4882,11 @@ async function noticesCommand(args: string[]): Promise<void> {
     return
   }
   for (const n of notices) {
+    if (isInfrastructure(n)) {
+      const safe = incidentOf(n)
+      if (safe) process.stdout.write(safe.id + '  ' + renderIncident(safe) + '\n')
+      continue
+    }
     const reset =
       n.resetsAtMs === undefined
         ? 'reset unknown (runtime did not state it)'

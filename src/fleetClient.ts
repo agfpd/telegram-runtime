@@ -69,6 +69,11 @@ export interface PendingApproval {
  *    `n1`, `n2`, … on re-detection), so it may be used as a de-dup key only WITHIN one
  *    board lifetime — see FleetFace's guard-drop on reconcile. */
 export interface FleetNotice {
+  audience?: string
+  revision?: number
+  recovered?: boolean
+  unclassified?: number
+  counts?: { waiting: number; unknown: number; expired: number; accepted: number }
   id: string
   /** the peer that went mute */
   personality: string
