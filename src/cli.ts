@@ -18,6 +18,8 @@ import {
 import { homedir, tmpdir } from 'os'
 import { basename, dirname, extname, join } from 'path'
 import { spawn, spawnSync } from 'child_process'
+import { AssessmentActivity } from './assessmentActivity.ts'
+import { AssessmentIngress, assessmentDir, assessmentEnabled } from './assessmentIngress.ts'
 import { selfInstall } from './selfInstall.ts'
 import { runSelfConfig } from './selfConfig.ts'
 import {
@@ -232,6 +234,7 @@ type IapEnvelope = {
 }
 
 type RuntimeContext = {
+  ingress?: AssessmentIngress
   cwd: string
   owner: PeerProfile
   ownerUserId: string
@@ -2358,6 +2361,7 @@ export function createOpencodeJournalParser(
 }
 
 type TranscriptReader = {
+  silent: () => boolean
   path: string
   poll: () => ToolEvent[]
   contextTokens: () => number | null
@@ -2412,13 +2416,14 @@ function mtimeMsOrNull(path: string): number | null {
 // parser dedups by `seq`; claude/codex transcripts never rotate.
 // The offset always advances to a newline boundary; a trailing partial line
 // (write in flight) is left for the next poll.
-export function createLineTail(path: string, fromStart = false): { poll: () => string[] } | null {
+export function createLineTail(path: string, fromStart = false, seed?: (end: number) => number): { poll: () => string[] } | null {
   let offset = 0
   let ino = 0
   try {
     const st = statSync(path)
     offset = fromStart ? 0 : st.size
     ino = st.ino
+    if (!fromStart && seed) offset = seed(offset)
   } catch {
     return null
   }
@@ -2486,16 +2491,21 @@ function createTranscriptReader(
   const oc = rt === 'opencode' ? createOpencodeJournalParser(isOperator, opencodeMcpClients(target)) : null
   const parse = oc ? oc.events : rt === 'codex' ? codexLineEvents : claudeLineEvents
   const tokensOf = oc ? oc.tokens : rt === 'codex' ? codexContextTokens : claudeContextTokens
-  const tail = createLineTail(path, fromStart)
+  const dir = assessmentDir(iapeerRoot())
+  const guard = assessmentEnabled(dir) ? new AssessmentActivity(dir, rt, rt + '-' + target.personality, path) : null
+  const tail = createLineTail(path, fromStart, guard ? end => guard.seed(end) : undefined)
   if (!tail) return null
   let lastTokens: number | null = null
   return {
     path,
+    silent: () => guard?.silent() ?? false,
     contextTokens: () => lastTokens,
     poll(): ToolEvent[] {
       try {
         const events: ToolEvent[] = []
-        for (const line of tail.poll()) {
+        const lines = tail.poll()
+        if (oc && guard) guard.indexOpenCodeBatch(lines)
+        for (const line of lines) {
           if (!line.trim()) continue
           let obj: unknown
           try {
@@ -2503,6 +2513,7 @@ function createTranscriptReader(
           } catch {
             continue
           }
+          if (guard?.hidden(obj as Record<string, unknown>)) continue
           for (const e of parse(obj, isOperator)) events.push(e)
           const t = tokensOf(obj)
           if (t !== null) lastTokens = t
@@ -2582,7 +2593,11 @@ async function watchPeerTurn(
     deliveredRt = r
   })
   let rt = anchorTurnRuntime(startDefault, undefined, undefined)
-  let reader = activityOn ? createTranscriptReader(target, isOperator, rt) : null
+  // A real inbound starts the only watcher. Even with Activity off we
+  // need native boundaries to avoid refreshing typing for subsequent maintenance.
+  const observeAssessment = assessmentEnabled(assessmentDir(iapeerRoot()))
+  const observe = activityOn || observeAssessment
+  let reader = observe ? createTranscriptReader(target, isOperator, rt) : null
   if (activityOn && !reader) {
     logActivity('reader.none', { peer: target.personality, runtime: rt, cwd: target.cwd })
   }
@@ -2613,7 +2628,7 @@ async function watchPeerTurn(
   if (activityOn) activityCheckpoints.set(target.personality, () => (checkpointRequested = true))
 
   const flush = async (active: boolean): Promise<void> => {
-    if (!reader) return // events may be empty: the active frame is then splash-only
+    if (!activityOn || !reader) return // events may be empty: the active frame is then splash-only
     // v0.7 gates: no orphan "✓ 0 шагов", and post-checkpoint статус2 waits for a
     // real tool call before it is opened (see skipStatusFlush).
     if (skipStatusFlush(active, statusMessageId !== null, events.length > 0, allowSplashOnly)) return
@@ -2702,12 +2717,17 @@ async function watchPeerTurn(
             checkpointRequested = false
             await finalizeAndReset()
           }
+          const fenced = reader?.silent()
           const fresh = reader ? reader.poll() : []
           if (fresh.length) {
             events.push(...fresh)
             splash = pickSplash() // a fresh verb on each new tool call (v0.6)
           }
-          await flush(true)
+          if (!fresh.length && (reader?.silent() || fenced)) {
+            // Finish the real segment once; maintenance never creates a splash.
+            if (statusMessageId !== null) await finalizeAndReset()
+            else if (events.length) await flush(true)
+          } else await flush(true)
           await sleep(ACTIVITY_POLL_MS)
         }
       })()
@@ -2715,7 +2735,7 @@ async function watchPeerTurn(
 
   const started = Date.now()
   try {
-    if (typingOn) await bot.api.sendChatAction(chatId, 'typing').catch(() => {})
+    if (typingOn && !reader?.silent()) await bot.api.sendChatAction(chatId, 'typing').catch(() => {})
     while (Date.now() - started < TYPING_CAP_MS) {
       await sleep(TYPING_POLL_MS)
       // Busy = the peer's pane-log advanced within PANELOG_BUSY_MS (it emits
@@ -2763,7 +2783,7 @@ async function watchPeerTurn(
       // newest transcript and, if a fresh-born one appeared, rebind FROM BYTE 0
       // — replaying it rebuilds the turn state accumulated during the blind
       // window. shouldRebindTranscript holds the full gate.
-      if (activityOn) {
+      if (observe) {
         const boundPath = reader?.path ?? null
         const boundMtime = boundPath ? mtimeMsOrNull(boundPath) : null
         if (!reader || boundMtime === null || boundMtime < started) {
@@ -2783,8 +2803,18 @@ async function watchPeerTurn(
           }
         }
       }
+      // Deletion of active can race the slower Activity loop. Consume native
+      // boundaries before refreshing typing, preserving real gestures for flush.
+      const fenced = reader?.silent()
+      if (reader && observeAssessment) {
+        const fresh = reader.poll()
+        if (activityOn && fresh.length) {
+          events.push(...fresh)
+          splash = pickSplash()
+        }
+      }
       if (busy || Date.now() - started < TYPING_MIN_MS) {
-        if (typingOn) await bot.api.sendChatAction(chatId, 'typing').catch(() => {})
+        if (typingOn && !fenced && !reader?.silent()) await bot.api.sendChatAction(chatId, 'typing').catch(() => {})
       } else {
         break
       }
@@ -2794,7 +2824,7 @@ async function watchPeerTurn(
     if (activityLoop) await activityLoop // let the in-flight poll/edit settle
     activeWatchers.delete(target.personality)
     activityCheckpoints.delete(target.personality)
-    if (reader) {
+    if (activityOn && reader) {
       // Capture any trailing tool calls (e.g. the final send_to_peer) then
       // collapse the status message to its single-line ✓ summary. If the turn
       // ended right after a checkpoint (no status open), flush(false) is a no-op.
@@ -4036,6 +4066,7 @@ function makePollingGeneration(
     stallMs: POLL_STALL_MS,
     stopStallMs: POLL_STOP_STALL_MS,
     heartbeatMs: POLL_HEARTBEAT_MS,
+    observe: batch => ctx.ingress?.tick(botKey, batch),
   })
   const bot = new Bot(credential.token, { client: { fetch: guarded.fetch as typeof fetch } })
   guardPollingBootstrap(bot, { botKey, generation, timeoutMs: POLL_BOOTSTRAP_MS, log: logPolling })
@@ -4065,6 +4096,7 @@ async function startPolling(
     onStart: info => {
       process.stderr.write(`telegram-runtime: polling ${botKey} as @${info.username}\n`)
     },
+    onInterrupted: () => ctx.ingress?.tick(botKey, null),
     log: logPolling,
     // Bot.stop's final offset-confirm request has its own guarded 10 s
     // deadline. This outer wait is only a last-resort generation fence.
@@ -4685,7 +4717,9 @@ async function runCommand(): Promise<void> {
   const releaseLocks: ReleaseLock[] = []
   let commandsSyncTimer: ReturnType<typeof setInterval> | undefined
   let fleetFace: FleetFace | null = null
+  let ingress: AssessmentIngress | undefined
   const cleanup = () => {
+    ingress?.stop()
     if (commandsSyncTimer) clearInterval(commandsSyncTimer)
     fleetFace?.stop()
     for (const release of releaseLocks.splice(0).reverse()) release()
@@ -4717,6 +4751,11 @@ async function runCommand(): Promise<void> {
     bots,
     credentials,
     approvalBotKey,
+  }
+  const dir = assessmentDir(iapeerRoot())
+  if (assessmentEnabled(dir)) {
+    ingress = ctx.ingress = new AssessmentIngress(dir, new Set(credentials.keys()), ownerUserId,
+      key => readPeerDirectory().byTelegramBot.get(key)?.personality)
   }
   // Build generation 1 before owner-facing surfaces start, so approval/notice
   // routing sees the complete bot map just as it did before supervision.

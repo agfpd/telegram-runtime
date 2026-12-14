@@ -27,6 +27,7 @@ export type PollingFetchOptions = {
   log: PollingLog
   stallMs: number
   stopStallMs: number
+  observe?: (updates: unknown[] | null) => void
   heartbeatMs: number
   now?: () => number
   recoveryMs?: number
@@ -72,10 +73,10 @@ function bufferedResponse(response: Response, bytes: Uint8Array): Response {
   })
 }
 
-function telegramUpdateCount(bytes: Uint8Array): number | null {
+function telegramUpdates(bytes: Uint8Array): unknown[] | null {
   try {
     const value = JSON.parse(new TextDecoder().decode(bytes)) as { ok?: unknown; result?: unknown }
-    return value.ok === true && Array.isArray(value.result) ? value.result.length : null
+    return value.ok === true && Array.isArray(value.result) ? value.result : null
   } catch {
     return null
   }
@@ -172,6 +173,9 @@ export function createGuardedPollingFetch(options: PollingFetchOptions): Guarded
     maxCycleMs = 0
   }
 
+  const observe = (updates: unknown[] | null) => {
+    try { options.observe?.(updates) } catch { /* accounting must never veto delivery */ }
+  }
   const guardedFetch: FetchLike = async (input, init) => {
     if (!isGetUpdates(input)) return options.fetch(input, init)
 
@@ -243,7 +247,9 @@ export function createGuardedPollingFetch(options: PollingFetchOptions): Guarded
       const { response, bytes } = await Promise.race([operation, deadline, parentAbort])
       const cycleMs = Math.max(0, now() - startedAt)
       if (phase === 'long-poll') {
-        const count = telegramUpdateCount(bytes)
+        const batch = telegramUpdates(bytes)
+        observe(batch)
+        const count = batch?.length ?? null
         if (count === null) {
           reportError(new Error('getUpdates returned an unsuccessful or invalid Bot API response'), requestSeq, startedAt)
         } else {
@@ -254,6 +260,7 @@ export function createGuardedPollingFetch(options: PollingFetchOptions): Guarded
       }
       return bufferedResponse(response, bytes)
     } catch (error) {
+      if (phase === 'long-poll') observe(null)
       if (phase === 'long-poll' && !(error instanceof PollingDeadlineError) && !parentSignal?.aborted) {
         reportError(error, requestSeq, startedAt)
       }
@@ -345,6 +352,7 @@ export type PollingSupervisorOptions<TBot extends PollingBot<TInfo>, TInfo> = {
   initial?: PollingGeneration<TBot>
   makeGeneration: (generation: number) => PollingGeneration<TBot>
   publish: (bot: TBot, generation: number) => void
+  onInterrupted?: () => void
   onStart: (info: TInfo, generation: number) => void | Promise<void>
   log: PollingLog
   signal?: AbortSignal
@@ -424,6 +432,7 @@ export async function supervisePolling<TBot extends PollingBot<TInfo>, TInfo>(
         aborted,
       ])
       active = false
+      try { options.onInterrupted?.() } catch { /* supervision must continue */ }
       if (startupTimer) clearTimeout(startupTimer)
 
       if (outcome.kind === 'aborted') {
