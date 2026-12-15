@@ -541,8 +541,10 @@ export function peerBotKey(profile: PeerProfile): string | undefined {
   return undefined
 }
 
-function readPeersIndex(): PeersIndex {
-  const index = readJsonFile<PeersIndex>(peersIndexPath()) ?? { version: 1, peers: [] }
+function readPeersIndex(requireIndex = false): PeersIndex {
+  const raw = readJsonFile<PeersIndex>(peersIndexPath())
+  if (requireIndex && !Array.isArray(raw?.peers)) throw new TelegramRuntimeError('missing peer directory')
+  const index = raw ?? { version: 1, peers: [] }
   // Resolve each registry peer's effective runtime: prefer `default_runtime`, fall back
   // to the legacy `runtime` mirror. Keeps PeerRecord.runtime populated even for a peer
   // that never hydrates (missing cwd/local profile) once the foundation drops the mirror.
@@ -569,8 +571,8 @@ function hydratePeerRecord(peer: PeerRecord): PeerRecord {
   }
 }
 
-function readPeerDirectory(): PeerDirectory {
-  const index = readPeersIndex()
+function readPeerDirectory(requireIndex = false): PeerDirectory {
+  const index = readPeersIndex(requireIndex)
   const peers = (Array.isArray(index.peers) ? index.peers : []).map(hydratePeerRecord)
   const byPersonality = new Map<string, PeerRecord>()
   const byTelegramBot = new Map<string, PeerRecord>()
@@ -3397,6 +3399,8 @@ async function handleInboundMessage(args: {
     return
   }
 
+  args.ctx.ingress?.routed(args.botKey, target.personality)
+
   // Activity-channel control command, scoped to the peer bound to this bot.
   // Intercepted before alias expansion and IAP delivery so the peer-LLM never
   // sees `/activity`. The fromId === ownerUserId guard above already restricts
@@ -4773,7 +4777,13 @@ async function runCommand(): Promise<void> {
   const dir = assessmentDir(iapeerRoot())
   if (assessmentEnabled(dir)) {
     ingress = ctx.ingress = new AssessmentIngress(dir, new Set(credentials.keys()), ownerUserId,
-      key => readPeerDirectory().byTelegramBot.get(key)?.personality)
+      key => {
+        // Approval taps go to the broker, not IAP. Text/media still use the
+        // live binding even on a role=approval credential (see handleInboundMessage).
+        const peer = readPeerDirectory(true).byTelegramBot.get(key)
+        if (peer) return peer.personality
+        return credentials.get(key)?.role === APPROVAL_BOT_ROLE ? null : undefined
+      })
   }
   // Build generation 1 before owner-facing surfaces start, so approval/notice
   // routing sees the complete bot map just as it did before supervision.

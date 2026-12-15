@@ -47,6 +47,7 @@ export class AssessmentIngress {
   // Persist the observation time, never the message. An empty poll cannot
   // erase an owner update whose directory lookup failed.
   private readonly pending = new Map<string, number>()
+  private readonly observed = new Map<string, number>()
   private readonly cycles = new Map<string, number>()
   private lastUserMs = 0
   private healthySinceMs = 0
@@ -62,7 +63,7 @@ export class AssessmentIngress {
     private dir: string,
     private bots: ReadonlySet<string>,
     private owner: string,
-    private resolve: (bot: string) => string | undefined,
+    private resolve: (bot: string) => string | null | undefined,
     private now = Date.now,
   ) {
     this.file = join(dir, 'ingress', 'telegram.json')
@@ -131,6 +132,7 @@ export class AssessmentIngress {
         this.healthySinceMs = 0
       }
       if (ownerInput) {
+        this.observed.set(bot, now)
         this.pending.set(bot, Math.max(this.pending.get(bot) ?? 0, now))
         this.publish(now)
       }
@@ -138,14 +140,16 @@ export class AssessmentIngress {
       if (at && updates) {
         try {
           const peer = this.resolve(bot)
-          if (peer) {
+          // null = explicitly service-only; undefined = unknown binding.
+          if (peer === null) this.pending.delete(bot)
+          else if (peer) {
             this.byPeer.set(peer, Math.max(this.byPeer.get(peer) ?? 0, at))
             this.pending.delete(bot)
           }
         } catch { /* Retry on the next successful poll. */ }
       }
     }
-    // A permanently unmapped bot (e.g. the shared approval service) cannot
+    // A permanently unmapped agent bot cannot
     // be attributed. Only actual owner input, never a gap, starts this hold.
     for (const [key, at] of this.pending) {
       if (now - at >= 4 * 60 * 60_000) this.pending.delete(key)
@@ -160,6 +164,15 @@ export class AssessmentIngress {
       this.expiry = setTimeout(() => this.tick(), Math.max(1, next - this.now()))
       this.expiry.unref()
     }
+  }
+
+  // The directory can change between the batch and a later message handler.
+  // Account for the actual route too, using the original observation time.
+  routed(bot: string, peer: string): void {
+    const at = this.observed.get(bot)
+    if (this.stopped || !at || at <= (this.byPeer.get(peer) ?? 0)) return
+    this.byPeer.set(peer, at)
+    this.publish(this.now())
   }
 
   private expire(now: number): void {
