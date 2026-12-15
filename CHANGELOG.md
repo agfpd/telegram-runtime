@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Granular history begins at the initial public release (0.16.5); earlier work
 predates the public repository.
 
+## [0.31.2] - 2026-12-15
+
+### Fixed
+
+- Withhold assessment readiness until polling drains outstanding pages.
+  Preserve owner activity across temporary binding failures and account for
+  the actual inbound route. An unbound approval service bot no longer needs
+  an agent binding for assessment readiness.
+
 ## [0.31.1] - 2026-12-14
 
 ### Fixed
