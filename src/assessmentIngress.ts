@@ -44,6 +44,9 @@ function retireSocket(path: string, old: Stats): boolean {
 export class AssessmentIngress {
   private readonly file: string
   private readonly byPeer = new Map<string, number>()
+  // Persist the observation time, never the message. An empty poll cannot
+  // erase an owner update whose directory lookup failed.
+  private readonly pending = new Map<string, number>()
   private readonly cycles = new Map<string, number>()
   private lastUserMs = 0
   private healthySinceMs = 0
@@ -67,6 +70,10 @@ export class AssessmentIngress {
       const old = JSON.parse(readFileSync(this.file, 'utf8'))
       if (old.v === 1 && old.source === 'telegram') {
         this.lastUserMs = timestamp(old.lastUserMs)
+        for (const [bot, ms] of Object.entries(old.pendingByBot ?? {})) {
+          if (timestamp(ms)) this.pending.set(bot, timestamp(ms))
+          this.lastUserMs = Math.max(this.lastUserMs, timestamp(ms))
+        }
         for (const [peer, ms] of Object.entries(old.byPeer ?? {})) {
           if (timestamp(ms)) this.byPeer.set(peer, timestamp(ms))
           this.lastUserMs = Math.max(this.lastUserMs, timestamp(ms))
@@ -116,22 +123,34 @@ export class AssessmentIngress {
     if (!assessmentEnabled(this.dir)) return this.stop()
     this.expire(now)
     if (bot && this.bots.has(bot)) {
-      if (!updates) this.cycles.delete(bot)
+      // Require a drained poll, not merely a successful page. No assumptions
+      // about page size, nor changes to grammY offsets, retries or handlers.
+      if (updates?.length === 0) this.cycles.set(bot, now)
       else {
-        this.cycles.set(bot, now)
-        if (ownerInput) {
-          // Commit global activity even when the binding lookup fails.
-          this.publish(now)
-          try {
-            const peer = this.resolve(bot)
-            if (peer) this.byPeer.set(peer, Math.max(this.byPeer.get(peer) ?? 0, now))
-          } catch {
-            this.cycles.delete(bot)
+        this.cycles.delete(bot)
+        this.healthySinceMs = 0
+      }
+      if (ownerInput) {
+        this.pending.set(bot, Math.max(this.pending.get(bot) ?? 0, now))
+        this.publish(now)
+      }
+      const at = this.pending.get(bot)
+      if (at && updates) {
+        try {
+          const peer = this.resolve(bot)
+          if (peer) {
+            this.byPeer.set(peer, Math.max(this.byPeer.get(peer) ?? 0, at))
+            this.pending.delete(bot)
           }
-        }
+        } catch { /* Retry on the next successful poll. */ }
       }
     }
-    if (!this.bots.size || this.cycles.size !== this.bots.size) this.healthySinceMs = 0
+    // A permanently unmapped bot (e.g. the shared approval service) cannot
+    // be attributed. Only actual owner input, never a gap, starts this hold.
+    for (const [key, at] of this.pending) {
+      if (now - at >= 4 * 60 * 60_000) this.pending.delete(key)
+    }
+    if (this.pending.size || !this.bots.size || this.cycles.size !== this.bots.size) this.healthySinceMs = 0
     else this.healthySinceMs ||= now
     this.publish(now)
     // A long STT handler can stall the next poll without any network error.
@@ -281,7 +300,8 @@ export class AssessmentIngress {
     const tmp = this.file + '.' + randomUUID()
     try {
       mkdirSync(join(this.dir, 'ingress'), { recursive: true, mode: 0o700 })
-      writeFileSync(tmp, JSON.stringify(this.snapshot(updatedMs)), { flag: 'wx', mode: 0o600 })
+      const state = { ...this.snapshot(updatedMs), pendingByBot: this.pending.size ? Object.fromEntries(this.pending) : undefined }
+      writeFileSync(tmp, JSON.stringify(state), { flag: 'wx', mode: 0o600 })
       renameSync(tmp, this.file)
       this.updatedMs = updatedMs
     } catch {

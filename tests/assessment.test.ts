@@ -127,7 +127,8 @@ test('ingress: opt-in, atomic global before lookup, health of ALL polls, restart
   const file = join(dir, 'ingress/telegram.json')
   const read = () => JSON.parse(readFileSync(file, 'utf8'))
   let now = 100000,
-    before = 0
+    before = 0,
+    unavailable = true
   const start = () =>
     new AssessmentIngress(
       dir,
@@ -139,7 +140,7 @@ test('ingress: opt-in, atomic global before lookup, health of ALL polls, restart
         } catch {
           /* simulated disk failure */
         }
-        if (key === 'b') throw Error('directory unavailable')
+        if (key === 'b' && unavailable) throw Error('directory unavailable')
         return 'agent'
       },
       () => now,
@@ -155,6 +156,8 @@ test('ingress: opt-in, atomic global before lookup, health of ALL polls, restart
     expect(read().lastUserMs).toBe(0)
     expect(read().healthySinceMs).toBe(0)
     writer.tick('b', [])
+    expect(read().healthySinceMs).toBe(0)
+    writer.tick('a', [])
     expect(read().healthySinceMs).toBe(now++)
     const batch = [{ message: { from: { id: 8 } } }, { message: { from: { id: 7 }, voice: { file_id: 'secret' } } }]
     const guarded = createGuardedPollingFetch({
@@ -182,6 +185,15 @@ test('ingress: opt-in, atomic global before lookup, health of ALL polls, restart
     expect(read().lastUserMs).toBe(now)
     writer.tick('b', [])
     writer.tick('a', [])
+    expect(read().healthySinceMs).toBe(0)
+    writer.stop()
+    writer = start()
+    unavailable = false
+    now++
+    writer.tick('b', [])
+    writer.tick('a', [])
+    expect(read().byPeer.agent).toBe(now - 1)
+    expect(read().healthySinceMs).toBe(now)
     now += 30000
     writer.tick('a', [])
     now += 15001
@@ -424,5 +436,28 @@ test('stopping an incumbent cannot unlink a replacement at its old path', async 
   } finally {
     writer.stop()
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('unmapped owner hold is bounded by the 4h window, not extended by outages or empty polls', () => {
+  const dir = fixture()
+  enable(dir)
+  let now = 100000
+  const writer = new AssessmentIngress(dir, new Set(['a']), '7', () => undefined, () => now)
+  const read = () => JSON.parse(readFileSync(join(dir, 'ingress/telegram.json'), 'utf8'))
+  try {
+    writer.tick('a', [{ message: { from: { id: 7 } } }])
+    now += 4 * 3600000 - 1
+    writer.tick('a', [])
+    expect(read().healthySinceMs).toBe(0)
+    writer.tick('a', null)
+    now++
+    writer.tick('a', [])
+    expect(read().healthySinceMs).toBe(now)
+    expect(read().lastUserMs).toBe(100000)
+    expect(read().byPeer).toEqual({})
+  } finally {
+    writer.stop()
+    rmSync(dir, { recursive: true })
   }
 })
