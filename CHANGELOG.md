@@ -8,6 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Granular history begins at the initial public release (0.16.5); earlier work
 predates the public repository.
 
+## [0.31.5] - 2026-12-16
+
+### Fixed
+
+- Prevent old actions and transport receipts from replaying when a sleeping
+  peer resumes. Preserve early actions across a delayed transcript binding.
+
+### Changed
+
+- Use English activity labels and literal command names. Omit the envelope
+  and confirmation suffix on confirmed IAP routes and hide completed zero
+  shell exits. Keep errors, pending, queued and unknown outcomes visible.
+
 ## [0.31.4] - 2026-12-16
 
 ### Changed
