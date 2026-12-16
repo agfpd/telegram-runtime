@@ -31,8 +31,8 @@ not a read receipt. Queue, pending, unknown and failed outcomes retain their lab
 A detail waits for an ordinary frame or collapse; after a checkpoint it cannot
 start a status, so a late detail without further work can be absent. The active
 tail is bounded; collapse retains the latest nested action and six receipts with
-an overflow count. Public CUA titles outside the restricted action-phrase grammar fall back to a
-generic action. The transcript selector remains the existing cwd/mtime selector.
+an overflow count. Public CUA titles retain their original language. Without a usable public title,
+the heading is just Computer Use. The transcript selector remains the existing cwd/mtime selector.
 
 ## Command topics vs v0.31.4
 
@@ -66,10 +66,13 @@ The existing newest-matching-cwd selector is not an identity guarantee for
 parallel sessions sharing the same cwd. The watcher is not a durable log.
 
 
-## Computer Use titles vs v0.31.5
+## Computer Use titles vs v0.31.6
 
-Run `bun scripts/proof-cua.ts /path/to/v0.31.5 ROLLOUT` on the local Dec 16
-recording. Compares 41 native calls through ordinal 6191 with their public
-titles, not their scripts. Measures JSON parsing and one render per call,
-alternating A/B order for 200 passes after 20 warmups. No live CUA, model,
-Telegram or network access. Times are for the entire preloaded sample.
+Run `bash scripts/proof-public-title.sh /path/to/v0.31.6 ROLLOUT` on the
+local Dec 16 recording (15:40:00–15:48:59 Moscow time). The incident-specific
+projection requires ripgrep with PCRE2 and passes only timestamps and public
+titles to the replay, never a complete tool call. No titles in the report.
+It expects exactly 32 records, not an arbitrary transcript format. Test cases
+for missing, quoted, sensitive and overlong titles are in tests/cuaTitle.test.ts.
+Timing covers 32 synthetic calls containing just those projected titles and a
+render per call. 200 alternating A/B passes after 20 warmups; no live tools.

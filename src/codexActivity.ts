@@ -6,32 +6,50 @@ export type Gesture = { tool: string; label?: string; detail?: true; receipt?: t
 
 const name = (x: unknown) => typeof x === 'string' && NAME_RE.test(x) ? x : undefined
 
-// Only the public CUA title, never code, commentary, output or reasoning.
-// Telegram auto-links even plain text. Accept only a bounded public action
-// phrase, not arbitrary title strings. Reject the whole title rather than
-// clipping a credential, URL or code fragment into something innocuous.
-const actionStart = /^(?:[a-z]{2,16}ing|[а-яё]{2,20}[ую](?:сь)?|повторно)$/i
-const uiNames = new Set(['macOS', 'iOS', 'iCloud', 'TextEdit', 'GitHub', 'OpenAI', 'DevTools', 'YouTube'])
-const sensitive = /(?:token|secret|password|passcode|passwd|credential|cookie|bearer|privatekey|apikey|токен|секрет|парол|ключ|куки|приватн)/i
-const reserved = /^(?:key|sk|pk|ghp|otp|pin|auth|iap|http|https|www|curl|wget|sudo|bash|zsh|eval|exec|javascript|function|return|await|const|var|import|export|ssh|rm|echo|cat|chmod|python|node)$/i
+// Only the native public title is eligible. Topics ("API key", "credentials",
+// etc.) are ordinary text, not evidence of a secret. Remove value-shaped
+// spans before clipping: Telegram auto-links even without parse_mode.
+const field = /^(?:key|api[-_]?key|(?:access[-_]?|refresh[-_]?)?token|secret|password|passcode|passwd|credentials?|cookie|authorization|otp|pin|ключ|пароль|токен|секрет)$/iu
+const opaque = /(?:[a-z0-9_+-]{24,}|[a-f0-9]{16,}|[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}|\d{5,}|(?:sk|pk|gh[pousr]|github_pat|xox[baprs])[_-][a-z0-9_-]+|(?:AKIA|ASIA)[A-Z0-9]{16})/i
+const link = /(?:@|^#|:\/\/|(?:https?|mailto|tel|tg|data|javascript):|[\p{L}\d-]\.\p{L}|\d+\.\d+\.\d+\.\d+)/iu
 
 function publicTitle(value: unknown): string | undefined {
-  if (typeof value !== 'string' || value.length > 180 || /[^A-Za-zА-Яа-яЁё ,’'-]/.test(value)) return
-  const words = value.split(' ')
-  if (words.length < 2 || words.length > 20 || !actionStart.test(words[0])) return
-  for (const [index, word] of words.entries()) {
-    // A public-key label may name the field, never include a key value.
-    if (index === words.length - 1 && word === 'key' && words[index - 1] === 'public') continue
-    // No switches, repeated hyphens, embedded punctuation or mixed scripts.
-    const bare = word.endsWith(',') ? word.slice(0, -1) : word
-    const parts = bare.replace(/([A-Za-z])['’]s$/, '$1').split(/[-‑]/)
-    if (parts.length > 2) return
-    for (const part of parts) {
-      if (!/^(?:[А-Яа-яЁё]{1,24}|[A-Z]?[a-z]{1,15}|[A-Z]{1,5})$/.test(part) && !uiNames.has(part)) return
-      if (sensitive.test(part) || reserved.test(part)) return
+  if (typeof value !== 'string') return
+  // Bound work even on malformed input. Remove invisible formatting, flatten
+  // whitespace, and do not allow a title to impersonate another activity row.
+  const text = value.slice(0, 2048)
+    .replace(/[\p{Cf}\p{Cs}\uFE00-\uFE0F]/gu, '')
+    .replace(/[\p{Cc}\p{Z}\s]+/gu, ' ').trim()
+  if (!text || /IAP\s*→|-----BEGIN |[\x60{}]|=>|;\s*(?:return|await|const|let|var)\s/u.test(text)) return
+  const words: string[] = []
+  let length = 0
+  for (const word of text.split(' ')) {
+    const prev = words.at(-1) ?? ''
+    // Quoted assignments, flags and authorization headers may span multiple
+    // words. Stop at the value boundary rather than guessing where they end.
+    const separator = word.search(/[:=]/)
+    const name = separator > 0 ? word.slice(0, separator) : ''
+    if (name && field.test(name)) {
+      words.push(name + word[separator], '…')
+      break
     }
+    if (/^--|=|\$[\w{]/u.test(word) ||
+        (field.test(prev) && /^(?:[:'"«]|[A-Z]{6,}$)/u.test(word)) ||
+        (/^bearer$/i.test(prev) && !/^tokens?$/i.test(word))) {
+      words.push('…')
+      break
+    }
+    const mixed = word.length >= 12 && /[a-z]/i.test(word) && /\d/.test(word)
+    const redacted = link.test(word) || opaque.test(word) || mixed ||
+      /(?:^|[.:])[/\\][\w.~]|[A-Za-z]:\\|\w+\([^)]*\)|(?:[a-z][A-Z]){4}/u.test(word)
+    const part = redacted ? '…' : word
+    words.push(part)
+    length += part.length + 1
+    if (length > 181) break
   }
-  return value
+  let label = words.join(' ')
+  if (label.length > 180) label = label.slice(0, 179).replace(/[\uD800-\uDBFF]$/, '') + '…'
+  return /[\p{L}\p{N}]/u.test(label) ? label : undefined
 }
 
 export function computerAction(args: unknown): Gesture {
@@ -42,7 +60,7 @@ export function computerAction(args: unknown): Gesture {
       if (title) return { tool, label: title }
     } catch {}
   }
-  return { tool, label: 'Run automation' }
+  return { tool }
 }
 
 // Return constants only. The command itself may contain credentials, including argv[0].
