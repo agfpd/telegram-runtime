@@ -8,6 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Granular history begins at the initial public release (0.16.5); earlier work
 predates the public repository.
 
+## [0.31.4] - 2026-12-16
+
+### Changed
+
+- Show session-matched outgoing IAP transport receipts in existing Codex
+  activity updates, distinguishing queued and unconfirmed outcomes from
+  confirmations. A receipt does not imply that the recipient read the message.
+- Label computer actions and shell command topics using restricted public
+  vocabulary, without displaying code, arguments or message bodies.
+
 ## [0.31.3] - 2026-12-16
 
 ### Fixed
