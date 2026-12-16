@@ -1958,19 +1958,19 @@ export function codexLineEvents(
   if (!p || typeof p !== 'object') return []
   const t = p.type
   if ((t === 'function_call' || t === 'custom_tool_call' || t === 'local_shell_call') &&
-      typeof p.name === 'string' && !/^[A-Za-z0-9_.-]{1,160}$/.test(p.name)) return [{ tool: 'Инструмент' }]
+      typeof p.name === 'string' && !/^[A-Za-z0-9_.-]{1,160}$/.test(p.name)) return [{ tool: 'Tool' }]
   if (t === 'function_call' && typeof p.name === 'string') {
     // Intent is not a receipt. Native completions also cover indirect/batched sends.
     if (isOutboundGesture(p.name)) return []
     if (p.name === 'js' && p.namespace === 'mcp__cua_repl') return [computerAction(p.arguments)]
-    if (p.name === 'js') return [{ tool: 'Выполнение JavaScript' }]
+    if (p.name === 'js') return [{ tool: 'JavaScript' }]
     const label = codexCallLabel(p.name, p.arguments)
     if (label === null) return []
     const tool = shortToolName(p.name)
     return [label ? { tool, label } : { tool }]
   }
   if ((t === 'custom_tool_call' || t === 'local_shell_call') && typeof p.name === 'string') {
-    if (p.name === 'exec') return [{ tool: 'Запуск инструментов' }]
+    if (p.name === 'exec') return [{ tool: 'JavaScript' }]
     if (hideSendGesture(p.name, undefined, isOperator)) return [] // operator-bound (v0.8.1/.2)
     return [{ tool: shortToolName(p.name) }]
   }
@@ -2085,7 +2085,7 @@ export function skipStatusFlush(
 // feature — they show the substance of each call (see toolLabel) — so they are
 // preserved, never stripped wholesale.
 function gestureLine(e: ToolEvent): string {
-  if (e.receipt) return '✉ ' + e.tool + ' · ' + e.label
+  if (e.receipt) return e.tool + ' · ' + e.label
   return e.label ? `▸ ${e.tool}: ${e.label}` : `▸ ${e.tool}`
 }
 

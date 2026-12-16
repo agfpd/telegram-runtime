@@ -3,10 +3,10 @@ import { commandTopics } from '../src/commandTopics.ts'
 
 test('only literal command positions and verbs, with priority over generic pipeline tools', () => {
   expect(commandTopics('v="$HOME/some folder"; x="$v/sub dir"; cd repo; git status -sb; git branch -r|head; git ls-remote origin; npm view pkg; ls'))
-    .toEqual(['состояние Git', 'удалённые ссылки Git', 'метаданные npm'])
+    .toEqual(['git status', 'git ls-remote', 'npm view'])
   expect(commandTopics("A='git status; npm view' B=git rg 'git ls-remote|npm view' path | head -5"))
-    .toEqual(['поиск текста', 'начало вывода'])
-  expect(commandTopics('false && git status || git status')).toEqual(['состояние Git'])
+    .toEqual(['rg', 'head'])
+  expect(commandTopics('false && git status || git status')).toEqual(['git status'])
 })
 
 test('no labels from quoted, assigned, escaped, substituted, commented or heredoc text', () => {
@@ -22,4 +22,9 @@ test('no labels from quoted, assigned, escaped, substituted, commented or heredo
     'echo "' + '$var'.repeat(800) + '; git status',
     'echo ' + 'x'.repeat(4096) + '; git status',
   ]) expect(commandTopics(cmd)).toEqual([])
+})
+
+test('keeps literal utilities distinct without dropping the previously visible third topic', () => {
+  expect(commandTopics('tail input | grep needle | sed expr')).toEqual(['tail', 'grep', 'sed'])
+  expect(commandTopics('tail input | rg needle | grep word | sed expr')).toEqual(['tail', 'rg', 'grep', 'sed'])
 })

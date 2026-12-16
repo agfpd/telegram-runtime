@@ -1,20 +1,15 @@
 // Display only: literal command positions in a small, single-line shell grammar.
 // Never expand, run, or show arguments. No look-ahead for commands after an
 // unsupported construct. Separators inside quotes are just data.
-const actions = new Map([
-  ['git status', 'состояние Git'], ['git ls-remote', 'удалённые ссылки Git'],
-  ['npm view', 'метаданные npm'], ['git diff', 'различия Git'],
-  ['git log', 'история Git'], ['git rev-parse', 'ревизия Git'],
-  ['bun test', 'тесты Bun'], ['npm test', 'тесты npm'], ['tsc', 'проверка TypeScript'],
+const actions = new Set([
+  'git status', 'git ls-remote', 'npm view', 'git diff', 'git log', 'git rev-parse',
+  'bun test', 'npm test', 'tsc',
 ])
-const utilities = new Map([
-  ['rg', 'поиск текста'], ['grep', 'поиск текста'], ['find', 'поиск файлов'],
-  ['ls', 'список файлов'], ['cat', 'вывод данных'], ['tail', 'конец вывода'],
-  ['head', 'начало вывода'], ['sed', 'обработка текста'], ['wc', 'подсчёт'],
-  ['jq', 'обработка JSON'], ['sqlite3', 'SQLite'], ['pwd', 'рабочая папка'],
+const utilities = new Set([
+  'rg', 'grep', 'find', 'ls', 'cat', 'tail', 'head', 'sed', 'wc', 'jq', 'sqlite3', 'pwd',
 ])
 const allowed = new Set([
-  ...utilities.keys(), 'git', 'npm', 'bun', 'tsc', 'cd', 'echo', 'printf',
+  ...utilities, 'git', 'npm', 'bun', 'tsc', 'cd', 'echo', 'printf',
   'date', 'sort', 'uniq', 'cut', 'tr', 'true', 'false', 'diff', 'ps',
 ])
 // Alternatives are disjoint by first character. Quotes can occur mid-word;
@@ -36,10 +31,9 @@ export function commandTopics(cmd: string): string[] {
     if (part[0] === ';' || part[0] === '|' || part === '&&') {
       if (!bin && part !== ';') break
       const label = bin === 'git' || bin === 'npm' || bin === 'bun'
-        ? actions.get(bin + ' ' + arg) : actions.get(bin)
-      const fallback = utilities.get(bin)
-      if (label) specific.add(label)
-      else if (fallback) general.add(fallback)
+        ? bin + ' ' + arg : bin
+      if (actions.has(label)) specific.add(label)
+      else if (utilities.has(bin)) general.add(bin)
       if (specific.size === 3) break
       bin = arg = ''
     } else if (!bin) {
@@ -48,5 +42,7 @@ export function commandTopics(cmd: string): string[] {
       bin = part
     } else if (!arg) arg = part
   }
-  return [...specific, ...general].slice(0, 3)
+  // rg and grep used to share a label. Keep the third topic visible
+  // even when both are present.
+  return [...specific, ...general].slice(0, general.has('rg') && general.has('grep') ? 4 : 3)
 }

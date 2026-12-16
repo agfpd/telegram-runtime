@@ -20,8 +20,8 @@ const uiWords = new Set((
   'apps application settings profile interface form screen file menu button table'
 ).split(' '))
 export function computerAction(args: unknown): Gesture {
-  const tool = 'Управление компьютером'
-  if (typeof args !== 'string') return { tool }
+  const tool = 'Computer Use'
+  if (typeof args !== 'string') return { tool, label: 'Run automation' }
   try {
     const title = JSON.parse(args)?.title
     if (typeof title === 'string' && title.length <= 90 &&
@@ -29,7 +29,7 @@ export function computerAction(args: unknown): Gesture {
         title.toLowerCase().split(' ').every(word => uiWords.has(word)))
       return { tool, label: title }
   } catch {}
-  return { tool }
+  return { tool, label: 'Run automation' }
 }
 
 // Return constants only. The command itself may contain credentials, including argv[0].
@@ -45,10 +45,10 @@ function command(item: any): Gesture[] {
   const topics = typeof argv?.[0] === 'string' && /^(?:\/bin\/)?(?:zsh|bash|sh)$/.test(argv[0])
     ? commandTopics(cmd) : []
   const status = Number.isInteger(item.exit_code) && item.exit_code >= 0 && item.exit_code <= 255
-    ? 'код оболочки ' + item.exit_code : item.status === 'failed' ? 'ошибка оболочки' : 'без кода'
+    ? 'Shell exit ' + item.exit_code : item.status === 'failed' ? 'Shell failed' : 'Exit unknown'
   return topics.length
-    ? [{ tool: 'В команде', label: topics.join(' · ') + ' · ' + status, detail: true }]
-    : [{ tool: 'Команда терминала', label: status, detail: true }]
+    ? [{ tool: 'In command', label: topics.join(' · ') + ' · ' + status, detail: true }]
+    : [{ tool: 'Shell', label: 'Run command · ' + status, detail: true }]
 }
 
 function receipt(item: any): Gesture[] {
@@ -61,13 +61,14 @@ function receipt(item: any): Gesture[] {
   const failed = item.status === 'failed' || r?.isError === true || s?.ok === false
   const routed = !failed && item.status === 'completed' && s?.ok === true &&
     peer && runtime && (!requested || peer === requested)
-  const status = failed ? 'ошибка' : !routed ? 'нет подтверждения'
-    : s.acceptance === 'pending' || s.unconfirmed === true || s.queuedBy === 'acceptance' ? 'ожидает подтверждения'
-    : s.queued === true || s.pending === true ? 'в очереди'
-    : 'транспорт подтвердил'
+  const status = failed ? 'failed' : !routed ? 'unknown'
+    : s.acceptance === 'pending' || s.unconfirmed === true || s.queuedBy === 'acceptance' ? 'confirmation pending'
+    : s.queued === true || s.pending === true ? 'queued'
+    : undefined // only confirmed sends omit the status suffix
   const target = routed ? peer : requested ?? '?'
-  const channel = routed ? runtime : name(item.arguments?.runtime) ?? '?'
-  return [{ tool: 'IAP → ' + target, label: channel + ' · ' + status, detail: true, receipt: true }]
+  const requestedChannel = name(item.arguments?.runtime)
+  const channel = routed ? runtime : requestedChannel ? requestedChannel + ' (requested)' : 'channel unknown'
+  return [{ tool: 'IAP → ' + target, label: status ? channel + ' · ' + status : channel, detail: true, receipt: true }]
 }
 
 // Per live reader. No second scan, no global delivery log or timestamp joins.
@@ -86,7 +87,7 @@ export function completedActions(path: string) {
     let out: Gesture[]
     if (i.type === 'McpToolCall' && i.server === 'iapeer' && i.tool === 'send_to_peer') out = receipt(i)
     else if (i.id.startsWith('exec-') && i.type === 'CommandExecution') out = command(i)
-    else if (i.id.startsWith('exec-') && i.type === 'FileChange') out = [{ tool: 'Правка файлов', detail: true }]
+    else if (i.id.startsWith('exec-') && i.type === 'FileChange') out = [{ tool: 'Patch', detail: true }]
     else return []
     seen.add(key)
     return out

@@ -2,7 +2,7 @@ import { strict as assert } from 'node:assert'
 import { resolve } from 'node:path'
 import * as now from '../src/cli.ts'
 
-// bun scripts/proof-command-topics.ts /path/to/export-of-797fc58 ROLLOUT
+// bun scripts/proof-command-topics.ts /path/to/export-of-v0.31.4 ROLLOUT
 const [, , base, path] = process.argv
 const old: typeof now = await import(resolve(base, 'src/cli.ts'))
 const rows: string[] = []
@@ -22,11 +22,11 @@ function run(api: typeof now, report = false) {
     const events = parse(obj)
     if (report) {
       if (obj.payload.item.parsed_cmd?.every((x: any) => x.type === 'unknown')) unknown++
-      if (events.length && events[0].tool !== 'Команда терминала') {
+      if (events.length && !['Команда терминала', 'Shell'].includes(events[0].tool)) {
         named++
         if (api === old) namedBefore.add(obj.ordinal)
       } else if (namedBefore.has(obj.ordinal)) lost++
-      if (events[0]?.tool === 'В команде') topics++
+      if (events[0]?.tool === 'В команде' || events[0]?.tool === 'In command') topics++
       if (obj.ordinal === 3528) console.log(api.renderActivity('Working', events, true))
     }
     api.renderActivity('Working', events, true)

@@ -13,6 +13,7 @@ if (cua && !cua.startsWith('--')) {
   assert(line)
   const call = JSON.parse(line)
   const shown = candidate.codexLineEvents(call)
+  assert.equal(shown[0]?.tool, 'Computer Use')
   assert.equal(shown[0]?.label, 'Проверяю доступ к приложениям и браузерам')
   console.log('CUA:', before.codexLineEvents(call)[0].tool, '→', shown)
 }
@@ -25,6 +26,13 @@ for (const line of (await Bun.file(path).text()).split('\n')) {
       !/"type":"event_msg","payload":\{"type":"item_completed",.*"item":\{"type":"(?:McpToolCall|CommandExecution|FileChange)"/.test(header)) continue
   const row = JSON.parse(line)
   if (row.ordinal > 3529) break
+  if (row.ordinal === 2993) {
+    for (const api of [before, candidate]) {
+      const txt = api.renderActivity('Working', api.codexActivityParser(path)(row), true)
+      console.log(txt)
+      if (api === candidate) assert(txt.includes('tail · grep · sed · Shell exit 0'))
+    }
+  }
   if (row.ordinal >= 3525) sample.push(line)
   const tick = Math.floor(Date.parse(row.timestamp) / 500)
   if (!batches.has(tick)) batches.set(tick, [])
@@ -45,7 +53,7 @@ for (const [tick, lines] of batches) {
 
 function replay(next: boolean, example = false) {
   const api = next ? candidate : before
-  const parse = next ? candidate.codexActivityParser(path) : before.codexLineEvents
+  const parse = api.codexActivityParser(path)
   const events: Gesture[] = []
   let frames = 0
   let receipts = 0
@@ -58,19 +66,18 @@ function replay(next: boolean, example = false) {
         events.push(e)
       }
     }
-    // Old flush builds text even on idle polls; candidate skips unchanged frames.
-    if (!next || dirty) {
-      if (dirty) frames++
+    if (dirty) {
+      frames++
       assert(api.renderActivity('Working', events, true).length <= 4096)
     }
   }
   const collapse = api.renderActivity('Working', events, false)
   if (example) {
     const active = api.renderActivity('Working', events, true)
-    assert.equal(receipts, next ? 1 : 0)
+    assert.equal(receipts, 1)
     if (next) {
-      assert(/IAP → [a-z0-9-]+ · telegram · транспорт подтвердил/.test(collapse))
-      assert(active.includes('состояние Git · удалённые ссылки Git · метаданные npm'))
+      assert(/^IAP → [a-z0-9-]+ · telegram$/m.test(collapse))
+      assert(active.includes('git status · git ls-remote · npm view'))
     }
     console.log(active, '\n' + collapse)
   }

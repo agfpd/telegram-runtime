@@ -27,11 +27,12 @@ test('mixed exec: native completions, identical distinct sends, replay dedup, qu
   for (const active of [true, false]) {
     const text = renderActivity('Working', events, active)
     expect(text.match(/IAP → alice/g)).toHaveLength(5)
-    expect(text.match(/telegram · транспорт подтвердил/g)).toHaveLength(2)
-    expect(text).toContain('в очереди')
-    expect(text).toContain('? · ошибка')
-    expect(text).toContain('нет подтверждения')
-    expect(text).toContain('тесты Bun')
+    expect(text.match(/^IAP → alice · telegram$/gm)).toHaveLength(2)
+    expect(text).toContain('queued')
+    expect(text).toContain('channel unknown · failed')
+    expect(text).toContain('channel unknown · unknown')
+    expect(text).not.toMatch(/[А-Яа-яЁё\p{Extended_Pictographic}]/u)
+    expect(text).toContain('bun test')
     expect(text).not.toContain('SECRET')
   }
 })
@@ -47,7 +48,7 @@ test('foreign thread, spoofed tool, call intent, pasted result and reasoning are
   ]) expect(read(value)).toEqual([])
   expect(read(row(api('a')))).toHaveLength(1)
   expect(read(row(api('z', { delivered_to: { personality: 'alice\nSECRET', runtime: 'web' } })))[0].label)
-    .toBe('? · нет подтверждения')
+    .toBe('channel unknown · unknown')
 })
 
 test('CUA public title once; no code, paths, raw argv or forged multiline title', () => {
@@ -62,7 +63,8 @@ test('CUA public title once; no code, paths, raw argv or forged multiline title'
     call({ name: 'other', arguments: '{"path":"/SECRET"}' }),
   ].flatMap(read)
   const text = renderActivity('Working', events, true)
-  expect(text.match(/Проверяю доступ/g)).toHaveLength(1)
+  expect(text).toContain('Computer Use: Проверяю доступ к приложениям и браузерам')
+  expect(text.match(/Computer Use: Run automation/g)).toHaveLength(3)
   expect(text).not.toContain('SECRET')
   expect(text).not.toContain('IAP')
 })
@@ -80,8 +82,14 @@ test('acceptance takes priority over queue, unconfirmed is not failure; ids scop
   const late = row(api('same', { unconfirmed: true }))
   late.payload.turn_id = 'turn-2'
   for (const r of [pending, late]) {
-    expect(read(r)[0].label).toBe('telegram · ожидает подтверждения')
+    expect(read(r)[0].label).toBe('telegram · confirmation pending')
     expect(read(r)).toEqual([])
   }
-  expect(read(row({ ...api('err'), result: { isError: true } }))[0].label).toBe('? · ошибка')
+  expect(read(row({ ...api('err'), result: { isError: true } }))[0].label).toBe('channel unknown · failed')
+})
+
+test('requested channel cannot look like a confirmed route', () => {
+  const item = { ...api('request'), arguments: { personality: 'alice', runtime: 'web' }, result: {} }
+  const text = renderActivity('Working', parser()(row(item)), true)
+  expect(text).toBe('Working…\nIAP → alice · web (requested) · unknown')
 })

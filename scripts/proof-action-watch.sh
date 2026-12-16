@@ -24,9 +24,9 @@ const target = { personality: 'mock', cwd: homedir(), runtime: 'codex' }
 writeFileSync(path, JSON.stringify({ type: 'session_meta', payload: { id: thread, cwd: target.cwd } }) + '\n')
 const append = (obj) => appendFileSync(path, JSON.stringify(obj) + '\n')
 const done = (item) => append({ type: 'event_msg', payload: { type: 'item_completed', thread_id: thread, turn_id: 't', item } })
-const receipt = (id) => done({ type: 'McpToolCall', id, server: 'iapeer', tool: 'send_to_peer', status: 'completed',
+const receipt = (id, fields = {}) => done({ type: 'McpToolCall', id, server: 'iapeer', tool: 'send_to_peer', status: 'completed',
   arguments: { personality: 'alice', message: 'SECRET' },
-  result: { structuredContent: { ok: true, delivered_to: { personality: 'alice', runtime: 'telegram' } } } })
+  result: { structuredContent: { ok: true, delivered_to: { personality: 'alice', runtime: 'telegram' }, ...fields } } })
 const frames = []
 const api = {
   async sendMessage(chat, text) {
@@ -39,7 +39,11 @@ const api = {
     if (frames.length === 2) {
       receipt('a')
       receipt('a')
-      done({ id: 'exec-1', type: 'CommandExecution', command: ['zsh', '-lc', 'bun test SECRET'], exit_code: 0 })
+      receipt('queue', { queued: true })
+      receipt('pending', { unconfirmed: true })
+      receipt('failed', { ok: false })
+      receipt('unknown', { ok: null })
+      done({ id: 'exec-1', type: 'CommandExecution', command: ['zsh', '-lc', 'tail SECRET | grep SECRET | sed SECRET'], exit_code: 0 })
       checkpointActivity('mock')
     } else if (frames.length === 3) receipt('late')
   }
@@ -49,9 +53,15 @@ console.log(process.argv[2], frames)
 assert.equal(frames.length, 3)
 assert(!frames.join('').includes('SECRET'))
 if (process.argv[2] === 'after') {
-  assert.equal(frames[2].match(/IAP → alice/g)?.length, 1)
-  assert(frames[2].includes('тесты Bun'))
-} else assert(frames[1].includes('▸ exec'))
+  assert.deepEqual(frames[2].split('\n').slice(1), [
+    '▸ In command: tail · grep · sed · Shell exit 0',
+    'IAP → alice · telegram',
+    'IAP → alice · telegram · queued',
+    'IAP → alice · telegram · confirmation pending',
+    'IAP → alice · channel unknown · failed',
+    'IAP → alice · channel unknown · unknown',
+  ])
+} else assert(frames[2].includes('транспорт подтвердил'))
 TS
   env -i HOME="$root" PATH="$PATH" TELEGRAM_TYPING=0 TELEGRAM_TYPING_MIN_MS=250 \
     TELEGRAM_TYPING_POLL_MS=100 TELEGRAM_ACTIVITY_EDIT_MS=10 TELEGRAM_ACTIVITY_POLL_MS=25 \
