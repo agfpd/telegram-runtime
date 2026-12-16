@@ -52,6 +52,7 @@ import {
 } from './approvalCard.ts'
 import { NotifierCards, isInfrastructure, incidentOf, renderIncident } from './notifierCard.ts'
 import { buildNoticeText } from './noticeCard.ts'
+import { commandHint, completedActions, computerAction, type Gesture } from './codexActivity.ts'
 import { isSessionTransitionCommand } from './sessionTransitionGesture.ts'
 import { chunkFormatted, entitiesDelivered, formatOutbound, plainFallback, type Formatted, type OutEntity } from './outboundFormat.ts'
 // NAME_RE / RUNTIME / IAPEER_DIR / PEER_PROFILE_FILE are the shared ecosystem
@@ -1780,7 +1781,7 @@ const CODEX_SESSION_WINDOW_MS = Number(process.env.TELEGRAM_CODEX_WINDOW_MS ?? '
 // turn start minus this grace (clock/ordering slop cover, mirrors web-runtime).
 const TRANSCRIPT_REBIND_GRACE_MS = Number(process.env.TELEGRAM_TRANSCRIPT_GRACE_MS ?? '') || 15_000
 
-type ToolEvent = { tool: string; label?: string }
+type ToolEvent = Gesture
 
 function logActivity(event: string, fields: Record<string, unknown> = {}): void {
   if (!ACTIVITY_LOG_ENABLED) return
@@ -1834,18 +1835,6 @@ function hideSendGesture(
   if (!isOutboundGesture(name)) return false
   if (!isOperator) return true
   return !target || isOperator(target)
-}
-
-// Extract the send_to_peer target personality from a Codex function_call's
-// JSON-string arguments (v0.8.2).
-function codexSendTarget(args: unknown): string | undefined {
-  if (typeof args !== 'string' || !args) return undefined
-  try {
-    const parsed = JSON.parse(args) as Record<string, unknown>
-    return typeof parsed.personality === 'string' ? parsed.personality : undefined
-  } catch {
-    return undefined
-  }
 }
 
 // Normalize a label to a single line (newlines/runs of whitespace → one space).
@@ -1937,6 +1926,7 @@ export function claudeContextTokens(obj: unknown): number | null {
 }
 
 function codexCallLabel(name: string, args: unknown): string | null | undefined {
+  if (name !== 'exec_command' && name !== 'shell' && name !== 'bash') return undefined
   if (typeof args !== 'string' || !args) return undefined
   let parsed: Record<string, unknown>
   try {
@@ -1947,12 +1937,10 @@ function codexCallLabel(name: string, args: unknown): string | null | undefined 
     return undefined
   }
   const cmd = parsed.cmd ?? parsed.command
-  if ((name === 'exec_command' || name === 'shell' || name === 'bash') && typeof cmd === 'string') {
+  if (typeof cmd === 'string') {
     if (isSessionTransitionCommand(cmd)) return null
-    return oneLine(cmd.trim().split(/\s+/)[0] ?? '')
+    return commandHint(cmd)
   }
-  const fp = parsed.file_path ?? parsed.path
-  if (typeof fp === 'string') return basename(fp)
   return undefined
 }
 
@@ -1969,18 +1957,20 @@ export function codexLineEvents(
   const p = o.payload
   if (!p || typeof p !== 'object') return []
   const t = p.type
+  if ((t === 'function_call' || t === 'custom_tool_call' || t === 'local_shell_call') &&
+      typeof p.name === 'string' && !/^[A-Za-z0-9_.-]{1,160}$/.test(p.name)) return [{ tool: 'Инструмент' }]
   if (t === 'function_call' && typeof p.name === 'string') {
-    if (isOutboundGesture(p.name)) {
-      const target = codexSendTarget(p.arguments)
-      if (hideSendGesture(p.name, target, isOperator)) return [] // operator-bound (v0.8.1/.2)
-      return [{ tool: 'send_to_peer', label: target }] // agent→agent — keep, label = target
-    }
+    // Intent is not a receipt. Native completions also cover indirect/batched sends.
+    if (isOutboundGesture(p.name)) return []
+    if (p.name === 'js' && p.namespace === 'mcp__cua_repl') return [computerAction(p.arguments)]
+    if (p.name === 'js') return [{ tool: 'Выполнение JavaScript' }]
     const label = codexCallLabel(p.name, p.arguments)
     if (label === null) return []
     const tool = shortToolName(p.name)
     return [label ? { tool, label } : { tool }]
   }
   if ((t === 'custom_tool_call' || t === 'local_shell_call') && typeof p.name === 'string') {
+    if (p.name === 'exec') return [{ tool: 'Запуск инструментов' }]
     if (hideSendGesture(p.name, undefined, isOperator)) return [] // operator-bound (v0.8.1/.2)
     return [{ tool: shortToolName(p.name) }]
   }
@@ -1988,6 +1978,11 @@ export function codexLineEvents(
   if (t === 'tool_search_call') return [{ tool: 'tool_search' }]
   if (t === 'image_generation_call') return [{ tool: 'image_generation' }]
   return []
+}
+
+export function codexActivityParser(path: string) {
+  const completed = completedActions(path)
+  return (row: any) => row?.type === 'event_msg' ? completed(row) : codexLineEvents(row)
 }
 
 // Codex equivalent of claudeContextTokens (v0.8). Codex emits token_count
@@ -2090,6 +2085,7 @@ export function skipStatusFlush(
 // feature — they show the substance of each call (see toolLabel) — so they are
 // preserved, never stripped wholesale.
 function gestureLine(e: ToolEvent): string {
+  if (e.receipt) return '✉ ' + e.tool + ' · ' + e.label
   return e.label ? `▸ ${e.tool}: ${e.label}` : `▸ ${e.tool}`
 }
 
@@ -2103,7 +2099,7 @@ function gestureLine(e: ToolEvent): string {
 //   final:  FULL collapse to one line in claude-code's finish style — the splash
 //           verb in PAST tense + the turn duration + the context size in tokens
 //           ("Pondered for 32s · 680958 tokens", v0.8). The gesture list is
-//           dropped so no wall of text stays in history; durationMs is the status
+//           dropped except compact Codex completion details; durationMs is the status
 //           message's lifetime (creation → collapse); contextTokens is the raw
 //           context-occupancy count (window-independent) or null to omit it.
 export function renderActivity(
@@ -2115,24 +2111,31 @@ export function renderActivity(
 ): string {
   if (!active) {
     const base = `${pastTenseVerb(splash)} for ${formatTurnDuration(durationMs)}`
-    return contextTokens != null ? `${base} · ${contextTokens} tokens` : base
+    const summary = contextTokens != null ? `${base} · ${contextTokens} tokens` : base
+    // A checkpoint may beat the next active edit. Preserve transport metadata
+    // and the last nested action in the existing collapse, not another message.
+    const receipts = events.filter(e => e.receipt)
+    const action = events.filter(e => e.detail && !e.receipt).at(-1)
+    if (!receipts.length && !action) return summary
+    return [summary, ...(action ? [gestureLine(action)] : []),
+      ...(receipts.length > 6 ? ['⋯ +' + (receipts.length - 6)] : []),
+      ...receipts.slice(-6).map(gestureLine)].join('\n')
   }
   const head = `${splash}…`
   if (events.length === 0) return head
-  const build = (evts: ToolEvent[], trunc: boolean): string =>
-    [head, ...(trunc ? ['⋯'] : []), ...evts.map(gestureLine)].join('\n')
-  let shown = events.slice(-ACTIVITY_MAX_STEPS)
-  let truncated = events.length > shown.length
-  let text = build(shown, truncated)
-  // Whole-message guard for Telegram's 4096 cap. Labels are NOT clipped (v0.6),
-  // so an unusually long one could push the message over the limit; drop the
-  // oldest lines until it fits rather than let the edit be rejected.
-  while (text.length > MAX_TELEGRAM_TEXT && shown.length > 1) {
-    shown = shown.slice(1)
-    truncated = true
-    text = build(shown, truncated)
+  // Build once from newest to oldest. Reserve room for the omission marker.
+  let tail = ''
+  let index = events.length
+  while (index > 0 && events.length - index < ACTIVITY_MAX_STEPS) {
+    const line = '\n' + gestureLine(events[index - 1])
+    const budget = MAX_TELEGRAM_TEXT - head.length - (index > 1 ? 2 : 0)
+    if (tail.length + line.length > budget) {
+      break
+    }
+    tail = line + tail
+    index--
   }
-  return text
+  return head + (index ? '\n⋯' : '') + tail
 }
 
 // Claude stores each project's transcripts under ~/.claude/projects/<dir>, where
@@ -2492,7 +2495,7 @@ function createTranscriptReader(
   const path = activeTranscriptPath(target, rt)
   if (!path) return null
   const oc = rt === 'opencode' ? createOpencodeJournalParser(isOperator, opencodeMcpClients(target)) : null
-  const parse = oc ? oc.events : rt === 'codex' ? codexLineEvents : claudeLineEvents
+  const parse = oc ? oc.events : rt === 'codex' ? codexActivityParser(path) : claudeLineEvents
   const tokensOf = oc ? oc.tokens : rt === 'codex' ? codexContextTokens : claudeContextTokens
   const dir = assessmentDir(iapeerRoot())
   const guard = assessmentEnabled(dir) ? new AssessmentActivity(dir, rt, rt + '-' + target.personality, path) : null
@@ -2614,6 +2617,17 @@ async function watchPeerTurn(
   // duration shown in the completion line, v0.8). Reset per segment so статус2
   // after a checkpoint times its own lifetime, not the whole turn.
   let statusStartedAt = 0
+  // Details ride the next ordinary edit or collapse. A late receipt alone
+  // cannot trigger an API request (especially after an owner checkpoint).
+  let frame = 0
+  let renderedFrame = -1
+  const append = (fresh: ToolEvent[]) => {
+    events.push(...fresh)
+    if (fresh.some(e => !e.detail)) {
+      frame++
+      splash = pickSplash()
+    }
+  }
   let lastRendered = ''
   let lastEditAt = 0
   let throttledUntil = 0
@@ -2634,7 +2648,9 @@ async function watchPeerTurn(
     if (!activityOn || !reader) return // events may be empty: the active frame is then splash-only
     // v0.7 gates: no orphan "✓ 0 шагов", and post-checkpoint статус2 waits for a
     // real tool call before it is opened (see skipStatusFlush).
-    if (skipStatusFlush(active, statusMessageId !== null, events.length > 0, allowSplashOnly)) return
+    if (active && frame === renderedFrame) return
+    if (skipStatusFlush(active, statusMessageId !== null, frame > 0, allowSplashOnly)) return
+    const rendering = frame
     // Completion line (active=false) shows this status's lifetime + the peer's
     // current context size in tokens; both unused (0 / null) while active.
     const durationMs = !active && statusStartedAt ? Date.now() - statusStartedAt : 0
@@ -2669,6 +2685,7 @@ async function watchPeerTurn(
           AbortSignal.timeout(OUTBOUND_SEND_TIMEOUT_MS),
         )
       }
+      renderedFrame = rendering
       lastRendered = text
       lastEditAt = Date.now()
       logActivity('edit', { peer: target.personality, steps: events.length, active })
@@ -2691,16 +2708,18 @@ async function watchPeerTurn(
   // opens a fresh status message below the answer the peer just sent (v0.7 — see
   // activityCheckpoints). No-op if no status exists yet (nothing is stuck above
   // the answer). One last poll first so any trailing WORK gesture lands in THIS
-  // segment, not the next (send_to_peer itself is no longer a gesture — v0.8.1).
+  // segment, not the next. A native receipt can enrich this collapse.
   const finalizeAndReset = async (): Promise<void> => {
     if (statusMessageId === null) return
     try {
-      if (reader) events.push(...reader.poll())
+      if (reader) append(reader.poll())
     } catch {}
     await flush(false)
     statusMessageId = null
     statusStartedAt = 0 // статус2 re-anchors its duration on its own creation (v0.8)
     events.length = 0
+    frame = 0
+    renderedFrame = -1
     lastRendered = ''
     allowSplashOnly = false
     splash = pickSplash()
@@ -2723,8 +2742,7 @@ async function watchPeerTurn(
           const fenced = reader?.silent()
           const fresh = reader ? reader.poll() : []
           if (fresh.length) {
-            events.push(...fresh)
-            splash = pickSplash() // a fresh verb on each new tool call (v0.6)
+            append(fresh)
           }
           if (!fresh.length && (reader?.silent() || fenced)) {
             // Finish the real segment once; maintenance never creates a splash.
@@ -2812,8 +2830,7 @@ async function watchPeerTurn(
       if (reader && observeAssessment) {
         const fresh = reader.poll()
         if (activityOn && fresh.length) {
-          events.push(...fresh)
-          splash = pickSplash()
+          append(fresh)
         }
       }
       if (busy || Date.now() - started < TYPING_MIN_MS) {
@@ -2832,7 +2849,7 @@ async function watchPeerTurn(
       // collapse the status message to its single-line ✓ summary. If the turn
       // ended right after a checkpoint (no status open), flush(false) is a no-op.
       try {
-        events.push(...reader.poll())
+        append(reader.poll())
       } catch {}
       await flush(false)
     }

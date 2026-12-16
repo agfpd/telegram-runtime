@@ -184,12 +184,10 @@ describe('codexLineEvents — tool calls from a rollout line', () => {
   test('no operator predicate → send_to_peer function_call hidden (v0.8.1 default)', () => {
     expect(codexLineEvents(codexSend('arthur'))).toEqual([])
   })
-  test('target-aware (v0.8.2): operator send hidden, agent send shown with target label', () => {
+  test('no Codex call intent is treated as a send before its receipt', () => {
     const isOperator = (p: string) => p === 'arthur'
     expect(codexLineEvents(codexSend('arthur'), isOperator)).toEqual([])
-    expect(codexLineEvents(codexSend('darwin'), isOperator)).toEqual([
-      { tool: 'send_to_peer', label: 'darwin' },
-    ])
+    expect(codexLineEvents(codexSend('darwin'), isOperator)).toEqual([])
   })
 })
 
