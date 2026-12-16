@@ -7,28 +7,41 @@ export type Gesture = { tool: string; label?: string; detail?: true; receipt?: t
 const name = (x: unknown) => typeof x === 'string' && NAME_RE.test(x) ? x : undefined
 
 // Only the public CUA title, never code, commentary, output or reasoning.
-// Only display known UI vocabulary. Shape checks alone allow secrets or
-// personal names consisting solely of letters through.
-const uiWords = new Set((
-  'проверяю сравниваю открываю изучаю ищу выбираю смотрю заполняю читаю обновляю ' +
-  'доступ к в и на из для по с текущий текущую активную окно окну окна вкладку вкладки ' +
-  'приложениям приложения приложение браузерам браузер браузера страницу страницы ' +
-  'профиль форму настройки настройку интерфейс интерфейсу результат результаты ' +
-  'отображение верстку вёрстку макет экрана экран список меню кнопку файл таблицу ' +
-  'checking comparing opening reviewing inspecting reading searching selecting the a and ' +
-  'for to in on mobile desktop layout access browser tabs tab window page prices results ' +
-  'apps application settings profile interface form screen file menu button table'
-).split(' '))
+// Telegram auto-links even plain text. Accept only a bounded public action
+// phrase, not arbitrary title strings. Reject the whole title rather than
+// clipping a credential, URL or code fragment into something innocuous.
+const actionStart = /^(?:[a-z]{2,16}ing|[а-яё]{2,20}[ую](?:сь)?|повторно)$/i
+const uiNames = new Set(['macOS', 'iOS', 'iCloud', 'TextEdit', 'GitHub', 'OpenAI', 'DevTools', 'YouTube'])
+const sensitive = /(?:token|secret|password|passcode|passwd|credential|cookie|bearer|privatekey|apikey|токен|секрет|парол|ключ|куки|приватн)/i
+const reserved = /^(?:key|sk|pk|ghp|otp|pin|auth|iap|http|https|www|curl|wget|sudo|bash|zsh|eval|exec|javascript|function|return|await|const|var|import|export|ssh|rm|echo|cat|chmod|python|node)$/i
+
+function publicTitle(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.length > 180 || /[^A-Za-zА-Яа-яЁё ,’'-]/.test(value)) return
+  const words = value.split(' ')
+  if (words.length < 2 || words.length > 20 || !actionStart.test(words[0])) return
+  for (const [index, word] of words.entries()) {
+    // A public-key label may name the field, never include a key value.
+    if (index === words.length - 1 && word === 'key' && words[index - 1] === 'public') continue
+    // No switches, repeated hyphens, embedded punctuation or mixed scripts.
+    const bare = word.endsWith(',') ? word.slice(0, -1) : word
+    const parts = bare.replace(/([A-Za-z])['’]s$/, '$1').split(/[-‑]/)
+    if (parts.length > 2) return
+    for (const part of parts) {
+      if (!/^(?:[А-Яа-яЁё]{1,24}|[A-Z]?[a-z]{1,15}|[A-Z]{1,5})$/.test(part) && !uiNames.has(part)) return
+      if (sensitive.test(part) || reserved.test(part)) return
+    }
+  }
+  return value
+}
+
 export function computerAction(args: unknown): Gesture {
   const tool = 'Computer Use'
-  if (typeof args !== 'string') return { tool, label: 'Run automation' }
-  try {
-    const title = JSON.parse(args)?.title
-    if (typeof title === 'string' && title.length <= 90 &&
-        /^[A-Za-zА-Яа-яЁё]+(?: [A-Za-zА-Яа-яЁё]+){1,11}$/.test(title) &&
-        title.toLowerCase().split(' ').every(word => uiWords.has(word)))
-      return { tool, label: title }
-  } catch {}
+  if (typeof args === 'string') {
+    try {
+      const title = publicTitle(JSON.parse(args)?.title)
+      if (title) return { tool, label: title }
+    } catch {}
+  }
   return { tool, label: 'Run automation' }
 }
 

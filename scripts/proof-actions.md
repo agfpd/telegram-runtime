@@ -31,7 +31,7 @@ not a read receipt. Queue, pending, unknown and failed outcomes retain their lab
 A detail waits for an ordinary frame or collapse; after a checkpoint it cannot
 start a status, so a late detail without further work can be absent. The active
 tail is bounded; collapse retains the latest nested action and six receipts with
-an overflow count. Public CUA titles outside the UI vocabulary fall back to a
+an overflow count. Public CUA titles outside the restricted action-phrase grammar fall back to a
 generic action. The transcript selector remains the existing cwd/mtime selector.
 
 ## Command topics vs v0.31.4
@@ -64,3 +64,12 @@ a fresh header has a bounded 2 MiB recovery suffix. Missing or invalid native
 timestamps fail closed. Codex discovery reads only the first line (1 MiB cap).
 The existing newest-matching-cwd selector is not an identity guarantee for
 parallel sessions sharing the same cwd. The watcher is not a durable log.
+
+
+## Computer Use titles vs v0.31.5
+
+Run `bun scripts/proof-cua.ts /path/to/v0.31.5 ROLLOUT` on the local Dec 16
+recording. Compares 41 native calls through ordinal 6191 with their public
+titles, not their scripts. Measures JSON parsing and one render per call,
+alternating A/B order for 200 passes after 20 warmups. No live CUA, model,
+Telegram or network access. Times are for the entire preloaded sample.
