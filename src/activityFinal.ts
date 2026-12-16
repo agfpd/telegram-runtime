@@ -11,12 +11,14 @@ export function activityFinal(root: string, bot: Bot, chat: string, timeout: num
   const sign = (data: string) => createHmac('sha256', bot.token).update(JSON.stringify(['activity', chat, data])).digest('hex')
   const dir = bot.token ? join(root, 'state', 'telegram', 'activity', sign('directory')) : ''
   const path = (id: number) => join(dir, id + '.json')
-  async function save(id: number, text: string) {
+  async function save(id: number, text: string, temporary = false) {
     if (!dir) return
     const tmp = path(id) + '.' + randomUUID()
     try {
       await mkdir(dir, { recursive: true, mode: 0o700 })
-      await writeFile(tmp, JSON.stringify({ text, mac: sign(id + ':' + text) }), { mode: 0o600 })
+      await writeFile(tmp, JSON.stringify(temporary
+        ? { remove: sign('remove:' + id) }
+        : { text, mac: sign(id + ':' + text) }), { mode: 0o600 })
       await rename(tmp, path(id))
     } catch {
       await unlink(tmp).catch(() => {})
@@ -47,6 +49,26 @@ export function activityFinal(root: string, bot: Bot, chat: string, timeout: num
     if (dir) await unlink(path(id)).catch(() => log('journal.unlink.error'))
   }
 
+  // Separate MAC domain: no ordinary collapse record authorizes deletion.
+  async function remove(id: number, attempt = 0): Promise<void> {
+    if (!Number.isSafeInteger(id) || id <= 0) return
+    try {
+      await bot.api.deleteMessage(chat, id, AbortSignal.timeout(timeout))
+      log('temporary.deleted')
+    } catch (e) {
+      const { tgCode, retryAfter, detail } = classify(e)
+      if (!(tgCode === 400 && /message to delete not found/i.test(detail))) {
+        log('temporary.delete.error')
+        if (attempt < 3 && (!tgCode || tgCode === 429 || tgCode >= 500)) {
+          const delay = Math.max(2 ** attempt, retryAfter ?? 0) * 1000 + 250
+          setTimeout(() => void remove(id, attempt + 1), delay).unref()
+        }
+        return
+      }
+    }
+    if (dir) await unlink(path(id)).catch(() => log('journal.unlink.error'))
+  }
+
   async function recover() {
     if (!dir) return
     const files = await readdir(dir).catch((e: NodeJS.ErrnoException) => {
@@ -57,11 +79,15 @@ export function activityFinal(root: string, bot: Bot, chat: string, timeout: num
       if (!/^[1-9]\d*\.json$/.test(file)) continue
       const id = parseInt(file, 10)
       try {
-        const { text, mac } = JSON.parse(await readFile(path(id), 'utf8'))
+        const { text, mac, remove: proof } = JSON.parse(await readFile(path(id), 'utf8'))
+        if (file === id + '.json' && proof === sign('remove:' + id)) {
+          await remove(id)
+          continue
+        }
         if (typeof text !== 'string' || mac !== sign(id + ':' + text)) continue
         await edit(id, text)
       } catch { log('journal.read.error') }
     }
   }
-  return { save, edit, recover }
+  return { save, edit, recover, remove, saveTemporary: (id: number) => save(id, '', true) }
 }

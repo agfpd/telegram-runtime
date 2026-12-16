@@ -45,3 +45,28 @@ test('transient final edit retries the same summary on the same id only', async 
   await Bun.sleep(1400)
   expect(edits).toEqual(Array(2).fill(['1', 3, 'Codex · 33s']))
 })
+
+test('only signed temporary ids can be removed; copied proof and ordinary collapse cannot', async () => {
+  const { readdirSync, copyFileSync, writeFileSync } = await import('node:fs')
+  const root = mkdtempSync(join(tmpdir(), 'tg-remove-'))
+  const deleted: number[] = []
+  const edited: number[] = []
+  const journal = activityFinal(root, {
+    token: 'mock', api: {
+      async deleteMessage(_: string, id: number) { deleted.push(id) },
+      async editMessageText(_: string, id: number) { edited.push(id) },
+    },
+  } as any, '1', 1000, () => ({ detail: '' }), () => {})
+  try {
+    await journal.saveTemporary(12)
+    await journal.save(13, 'Codex · Interrupted')
+    const base = join(root, 'state/telegram/activity')
+    const dir = join(base, readdirSync(base)[0])
+    copyFileSync(join(dir, '12.json'), join(dir, '14.json'))
+    writeFileSync(join(dir, '15.json'), '{"remove":"fake"}')
+    await journal.recover()
+    await journal.recover()
+    expect(deleted).toEqual([12])
+    expect(edited).toEqual([13])
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})

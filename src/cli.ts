@@ -1573,7 +1573,7 @@ const PANELOG_BUSY_MS = Number(process.env.TELEGRAM_PANELOG_BUSY_MS ?? '') || 40
 // (they poll the same pane on the same cadence — see watchPeerTurn).
 const activeWatchers = new Set<string>()
 
-// The ONE coupling point between the (otherwise independent) activity channel and
+// Default coupling point between the (otherwise independent) activity channel and
 // the outbound path (v0.7). Problem: the activity status is a single message
 // edited in place, so when a peer sends a normal outbound message mid-turn it
 // lands BELOW the status — the stream gets stuck ABOVE the answers (actions on
@@ -1583,6 +1583,19 @@ const activeWatchers = new Set<string>()
 // Series [activity → answer → activity] then reads top-to-bottom in real order:
 // статус1 ✓ → answer → статус2 (new, below). Keyed by personality; a callback is
 // registered only while a watcher with an active activity stream is live.
+
+// The visible status is expendable, never the reply. One generation per
+// owner inbound; outbound callbacks capture that generation before any await.
+let inboundGeneration = 0
+const temporaryAnswers = new Map<string, {
+  generation: number
+  started: number
+  bot: Bot
+  chat: string
+  summary: (runtime: string) => string
+  landed: () => void
+  retire: () => void
+}>()
 const draftAnswers = new Map<string, {
   bot: Bot
   chat: string
@@ -2607,6 +2620,9 @@ async function watchPeerTurn(
 ): Promise<void> {
   const typingOn = process.env.TELEGRAM_TYPING !== '0'
   const activityOn = activityEnabledForPeer(target)
+  const temporary = activityOn && target.personality === process.env.TELEGRAM_TEMPORARY_PEER &&
+    /^[1-9]\d*$/.test(chatId) && Number.isSafeInteger(Number(chatId))
+  temporaryAnswers.get(target.personality)?.retire()
   if (!typingOn && !activityOn) return
   if (activeWatchers.has(target.personality)) return
   activeWatchers.add(target.personality)
@@ -2673,14 +2689,45 @@ async function watchPeerTurn(
   let allowSplashOnly = true
   // Keyed on activityOn, not the reader: the reader may be born mid-turn (the
   // stale-binding rebind below), and checkpoints must already be honoured then.
-  const draft = activityOn && target.personality === process.env.TELEGRAM_DRAFT_PEER &&
+  const draft = !temporary && activityOn && target.personality === process.env.TELEGRAM_DRAFT_PEER &&
     /^[1-9]\d*$/.test(chatId) && Number.isSafeInteger(Number(chatId))
     ? activityDraft(bot, chatId, () => logActivity('draft.unavailable', { peer: target.personality }))
     : null
-  if (activityOn && !draft) activityCheckpoints.set(target.personality, () => (checkpointRequested = true))
+  if (activityOn && !draft && !temporary) activityCheckpoints.set(target.personality, () => (checkpointRequested = true))
 
   const journal = activityJournal(bot, chatId, target.personality)
+  let answered = false
+  let maintenance = false
+  const discardStatus = () => {
+    const id = statusMessageId
+    statusMessageId = null
+    if (id !== null) void journal.remove(id)
+  }
+  const retire = () => {
+    if (done) return
+    done = true
+    temporaryAnswers.delete(target.personality)
+    activeWatchers.delete(target.personality)
+    discardStatus()
+  }
+  if (temporary) temporaryAnswers.set(target.personality, {
+    bot, chat: chatId, retire, started, generation: ++inboundGeneration,
+    landed() {
+      answered = true
+      discardStatus()
+    },
+    summary(runtime) {
+      if (runtime !== rt || maintenance || process.env.TELEGRAM_DRAFT_FOOTER === '0') return ''
+      // Last observed context, not total usage. No transcript read or API
+      // wait here, no edit to a delivered answer when more work follows.
+      return renderActivity('', [], false, Date.now() - started, reader?.contextTokens(), runtime) + ' · at send'
+    },
+  })
   const flush = async (active: boolean): Promise<void> => {
+    if (temporary) {
+      if (!active) discardStatus()
+      if (!active || answered || done) return
+    }
     if (!activityOn || (active && !reader)) return
     if (skipStatusFlush(active, statusMessageId !== null, frame > 0, allowSplashOnly)) return
     const now = Date.now()
@@ -2711,12 +2758,22 @@ async function watchPeerTurn(
         const msg = await bot.api.sendMessage(
           chatId,
           text,
-          undefined,
+          temporary ? { disable_notification: true } : undefined,
           AbortSignal.timeout(OUTBOUND_SEND_TIMEOUT_MS),
         )
+        if (temporary) {
+          if (!Number.isSafeInteger(msg.message_id) || msg.message_id <= 0) return
+          // Publish the id only after save: a concurrent answer/retirement
+          // must not unlink before rename or strand a late send receipt.
+          await journal.saveTemporary(msg.message_id)
+          if (answered || done) {
+            void journal.remove(msg.message_id)
+            return
+          }
+        }
         statusMessageId = msg.message_id
         statusStartedAt = Date.now()
-        await journal.save(statusMessageId, runtimeLabel(rt) + ' · Interrupted')
+        if (!temporary) await journal.save(statusMessageId, runtimeLabel(rt) + ' · Interrupted')
       } else {
         await bot.api.editMessageText(
           chatId,
@@ -2805,7 +2862,8 @@ async function watchPeerTurn(
           if (fresh.length) {
             append(fresh)
           }
-          if (!fresh.length && (reader?.silent() || fenced)) {
+          maintenance = !!(reader?.silent() || fenced)
+          if (!fresh.length && maintenance) {
             // Finish the real segment once; maintenance never creates a splash.
             if (statusMessageId !== null || (draft && statusStartedAt)) await finalizeAndReset()
             else if (events.length) await flush(true)
@@ -2817,8 +2875,9 @@ async function watchPeerTurn(
 
   try {
     if (typingOn && !reader?.silent()) await bot.api.sendChatAction(chatId, 'typing').catch(() => {})
-    while (Date.now() - started < TYPING_CAP_MS) {
+    while (!done && Date.now() - started < TYPING_CAP_MS) {
       await sleep(TYPING_POLL_MS)
+      if (done) break
       // Busy = the peer's pane-log advanced within PANELOG_BUSY_MS (it emits
       // output — spinner/tool — roughly every second while working). This poller
       // owns the turn-lifecycle `done` gate (set in finally), under which the
@@ -2880,7 +2939,7 @@ async function watchPeerTurn(
         }
       }
       if (busy || Date.now() - started < TYPING_MIN_MS) {
-        if (typingOn && !fenced && !reader?.silent()) await bot.api.sendChatAction(chatId, 'typing').catch(() => {})
+        if (typingOn && !answered && !fenced && !reader?.silent()) await bot.api.sendChatAction(chatId, 'typing').catch(() => {})
       } else if (!observe || (!rebound && (!awaitingDelivery || Date.now() - started >= IAP_SEND_TIMEOUT_MS))) {
         // A slow wake may outlast the startup grace. Let the activity loop
         // consume a late bind before collapse, without sending extra typing.
@@ -2888,12 +2947,15 @@ async function watchPeerTurn(
       }
     }
   } finally {
+    if (temporary) retire()
     done = true
-    draftAnswers.delete(target.personality)
+    if (draft) draftAnswers.delete(target.personality)
     draft?.reset()
     if (activityLoop) await activityLoop.catch(() => logActivity('poll.error'))
-    activeWatchers.delete(target.personality)
-    activityCheckpoints.delete(target.personality)
+    if (!temporary) {
+      activeWatchers.delete(target.personality)
+      activityCheckpoints.delete(target.personality)
+    }
     if (activityOn) {
       // Capture any trailing tool calls (e.g. the final send_to_peer) then
       // collapse the status message to its single-line ✓ summary. If the turn
@@ -4500,7 +4562,8 @@ export async function sendChunkResilient(
   throw lastErr
 }
 
-async function sendOutboundToTelegram(ctx: RuntimeContext, envelope: IapEnvelope): Promise<void> {
+async function sendOutboundToTelegram(ctx: RuntimeContext, envelope: IapEnvelope,
+  queuedGeneration = inboundGeneration): Promise<void> {
   const directory = readPeerDirectory()
   const source = directory.byPersonality.get(envelope.fromPersonality)
   const botKey = source ? peerBotKey(source) : undefined
@@ -4546,17 +4609,31 @@ async function sendOutboundToTelegram(ctx: RuntimeContext, envelope: IapEnvelope
     chunks: chunks.length,
   })
   const checkpoint = activityCheckpoints.get(envelope.fromPersonality)
+  const current = temporaryAnswers.get(envelope.fromPersonality)
+  // Never let an old queued reply consume a newer inbound. Legacy
+  // envelopes have no dispatch timestamp; they still get the queue fence.
+  const temporary = current && current.generation === queuedGeneration &&
+    !(envelope.sentAt && Date.parse(envelope.sentAt) < current.started) &&
+    current.bot.token === bot.token && current.chat === ctx.ownerUserId
+    ? current : undefined
   const pilot = draftAnswers.get(envelope.fromPersonality)
   const segment = pilot && pilot.bot.token === bot.token && pilot.chat === ctx.ownerUserId
     ? pilot.begin(envelope.fromRuntime) : undefined
   try {
+    if (temporary && chunks.length) {
+      try {
+        appendActivityFooter(chunks, temporary.summary(envelope.fromRuntime), MAX_TELEGRAM_TEXT)
+      } catch { logActivity('temporary.footer.error') }
+    }
     if (segment?.summary && !envelope.attachments.length)
       appendActivityFooter(chunks, segment.summary, MAX_TELEGRAM_TEXT)
     for (let i = 0; i < chunks.length; i++) {
       await sendChunkResilient(bot, ctx.ownerUserId, chunks[i], { chunk: i + 1, of: chunks.length })
+      if (i === 0) temporary?.landed()
     }
     for (const filePath of envelope.attachments) {
       await sendFileViaRawApi({ credential, chatId: ctx.ownerUserId, filePath })
+      if (!chunks.length) temporary?.landed()
     }
   } finally {
     segment?.resume()
@@ -4589,6 +4666,7 @@ function installStdinEnvelopeReader(ctx: RuntimeContext): void {
     const extracted = extractIapEnvelopes(buffer)
     buffer = extracted.rest
     for (const raw of extracted.envelopes) {
+      const queuedGeneration = inboundGeneration
       enqueueOutbound(async () => {
         // No-silent-drop contract (defect track telegram-sender-policy,
         // 2026-06-11): ANY envelope this bridge gives up on MUST leave a
@@ -4607,7 +4685,7 @@ function installStdinEnvelopeReader(ctx: RuntimeContext): void {
           throw err
         }
         try {
-          await sendOutboundToTelegram(ctx, envelope)
+          await sendOutboundToTelegram(ctx, envelope, queuedGeneration)
         } catch (err) {
           logOutbound('envelope.drop', {
             stage: 'send',

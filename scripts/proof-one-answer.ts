@@ -1,0 +1,189 @@
+// bun scripts/proof-one-answer.ts /path/to/v0.31.8 — real watchers and
+// outbound formatter, isolated transcripts, fake Bot API, no network.
+import assert from 'node:assert/strict'
+import { appendFileSync, cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+
+if (!process.argv[3]) {
+  for (const mode of ['before', 'after', 'multiple', 'off', 'files', 'long', 'none', 'failed', 'late', 'restart', 'adjacent', 'stalled', 'statusFailure', 'foreign']) {
+    const root = mkdtempSync(join(tmpdir(), 'tg-status-'))
+    try {
+      const src = mode === 'before' ? resolve(process.argv[2]) : process.cwd()
+      cpSync(join(src, 'src'), join(root, 'src'), { recursive: true })
+      for (const f of ['vendor', 'package.json', 'node_modules']) symlinkSync(join(src, f), join(root, f))
+      appendFileSync(join(root, 'src/cli.ts'), '\nexport { watchPeerTurn, sendOutboundToTelegram, activityJournal }\n')
+      const child = Bun.spawnSync([process.execPath, import.meta.path, root, mode], {
+        env: { HOME: root, IAPEER_ROOT: root, TELEGRAM_TYPING: '0', TELEGRAM_ACTIVITY_POLL_MS: '10',
+          TELEGRAM_ACTIVITY_EDIT_MS: '5', TELEGRAM_TYPING_MIN_MS: '440', TELEGRAM_TYPING_POLL_MS: '50',
+          TELEGRAM_TEMPORARY_PEER: mode === 'before' ? '' : 'mock', TELEGRAM_DRAFT_FOOTER: mode === 'off' ? '0' : '1' },
+        stdout: 'inherit', stderr: 'pipe',
+      })
+      if (child.exitCode !== 0) throw Error(child.stderr.toString())
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  }
+} else {
+  const [, , root, mode] = process.argv
+  assert.equal(root, homedir())
+  const { watchPeerTurn, sendOutboundToTelegram, activityJournal } = await import(join(root, 'src/cli.ts'))
+  const thread = '01a275f8-6baf-72e2-a164-a9b2e98b08ff'
+  const dir = join(root, '.codex/sessions')
+  mkdirSync(dir, { recursive: true })
+  const path = join(dir, 'rollout-x-' + thread + '.jsonl')
+  const target = { cwd: root, personality: 'mock', runtime: 'codex', interfaces: { telegram: { bot_username: 'mockbot' } } }
+  writeFileSync(join(root, 'peers-profiles.json'), JSON.stringify({ version: 1, peers: [target] }))
+  const append = (type: string, payload: any) => appendFileSync(path,
+    JSON.stringify({ timestamp: new Date().toISOString(), type, payload }) + '\n')
+  append('session_meta', { cwd: root, id: thread })
+  const action = (name: string) => append('response_item', { type: 'function_call', name, call_id: name })
+  const tokens = (input_tokens: number) => append('event_msg', { type: 'token_count',
+    info: { last_token_usage: { input_tokens }, total_token_usage: { input_tokens: 999999 } } })
+  const history = new Map<number, string>()
+  const statuses = new Set<number>()
+  const edits: string[] = []
+  const violations: string[] = []
+  const deletes: number[] = []
+  const replies: string[] = []
+  let seq = 0, drafts = 0, files = 0, failed = false
+  let release!: () => void
+  const gate = new Promise<void>(r => { release = r })
+  const bot = { token: 'fake', api: {
+    async sendMessageDraft() { drafts++ },
+    async sendMessage(chat: string, text: string, opts: any) {
+      const status = !opts?.entities
+      if (status && mode === 'statusFailure') throw Error('status unavailable')
+      if (!status && mode === 'failed' && !failed) {
+        failed = true
+        return { text: 'mismatch', message_id: ++seq }
+      }
+      const id = ++seq
+      history.set(id, text)
+      if (status) {
+        statuses.add(id)
+        if (opts?.disable_notification !== (mode === 'before' ? undefined : true)) violations.push('status flags')
+        if (mode === 'late') await gate
+      } else {
+        assert(!opts.disable_notification)
+        if (text.startsWith('Answer')) assert.equal(opts.entities[0].length, 6)
+        replies.push(text)
+        if (mode === 'adjacent' && replies.length === 1) await gate
+      }
+      return { text, message_id: id, entities: opts?.entities }
+    },
+    async editMessageText(chat: string, id: number, text: string) {
+      edits.push(text)
+      if (!statuses.has(id)) violations.push('foreign edit')
+      history.set(id, text)
+    },
+    async deleteMessage(chat: string, id: number) {
+      if (!statuses.has(id) || chat !== '123') violations.push('foreign delete')
+      deletes.push(id)
+      if (mode === 'stalled') await gate
+      if (mode === 'restart' && deletes.length === 1) throw Error('network')
+      history.delete(id)
+      return true
+    },
+  } }
+  globalThis.fetch = (async (url: string, opts: any) => {
+    assert(url.endsWith('/botfake/sendDocument'))
+    assert(opts.body.get('document') && opts.body.get('chat_id') === '123')
+    files++
+    return Response.json({ ok: true, result: { message_id: ++seq } })
+  }) as any
+  const ctx = { ownerUserId: '123', bots: new Map([['mockbot', bot]]), credentials: new Map([['mockbot', { token: 'fake' }]]) }
+  const answer = (message: string, attachments: string[] = []) =>
+    sendOutboundToTelegram(ctx, { message, attachments, fromPersonality: 'mock', fromRuntime: 'codex' })
+  const start = () => watchPeerTurn(bot, '123', target)
+  const job = start()
+  action('FIRST')
+  tokens(47967)
+  await Bun.sleep(90)
+  const footer = '\n\nCodex · <1s · 47,967 tokens · at send'
+  if (!['late', 'statusFailure'].includes(mode)) assert(edits.some(t => t.includes('FIRST')))
+  if (mode === 'failed') {
+    await assert.rejects(answer('Bad'))
+    assert(!deletes.length)
+  }
+  if (mode === 'foreign') {
+    const stale = { message: 'Old', fromPersonality: 'mock', fromRuntime: 'codex', attachments: [] }
+    await sendOutboundToTelegram(ctx, stale, 0)
+    await sendOutboundToTelegram(ctx, { ...stale, sentAt: '2000-01-01T00:00:00Z' })
+    ctx.ownerUserId = '124'
+    await answer('Foreign')
+    assert.deepEqual(replies, ['Old', 'Old', 'Foreign'])
+    assert(!deletes.length)
+    ctx.ownerUserId = '123'
+  }
+  if (mode === 'files') {
+    await answer('', [path])
+    assert.deepEqual(deletes, [1])
+    await answer('Text', [path])
+    assert.equal(files, 2)
+    assert.deepEqual(replies, ['Text' + footer])
+  } else if (mode === 'long') {
+    await answer('x'.repeat(4200))
+    await answer('y'.repeat(4096))
+    assert.deepEqual(replies, ['x'.repeat(4096), 'x'.repeat(104) + footer, 'y'.repeat(4096)])
+  } else if (mode === 'adjacent') {
+    const old = answer('First')
+    await Bun.sleep(10)
+    const next = start()
+    action('NEW')
+    tokens(123)
+    release()
+    await old
+    await Bun.sleep(80)
+    assert.deepEqual(deletes, [1])
+    assert(history.get(3)?.includes('NEW') && !history.get(3)?.includes('FIRST'))
+    await answer('Second')
+    assert.deepEqual(replies, ['First' + footer, 'Second\n\nCodex · <1s · 123 tokens · at send'])
+    await next
+  } else if (mode !== 'none') {
+    await answer('**Answer**')
+    if (mode === 'late') release()
+    await Bun.sleep(45)
+    action('SECOND')
+    tokens(50001)
+    await Bun.sleep(80)
+    if (mode === 'multiple' || mode === 'off') {
+      await answer('Next')
+      assert.deepEqual(replies, mode === 'off' ? ['Answer', 'Next'] :
+        ['Answer' + footer, 'Next\n\nCodex · <1s · 50,001 tokens · at send'])
+    }
+    if (mode === 'stalled') release()
+  }
+  await job
+  await Bun.sleep(30)
+  if (mode === 'restart') {
+    assert.deepEqual(deletes, [1])
+    await activityJournal(bot, '124').recover()
+    await activityJournal({ ...bot, token: 'other' }, '123').recover()
+    assert.deepEqual(deletes, [1])
+    // Fresh process, same synthetic state, no in-memory watcher or bot.
+    const recovery = Bun.spawnSync([process.execPath, '-e', `
+      import { activityJournal } from './src/cli.ts'
+      const bot = { token: 'fake', api: {
+        async deleteMessage(chat, id) { console.log(JSON.stringify([chat, id])) }
+      } }
+      await activityJournal(bot, '123').recover()
+      await activityJournal(bot, '123').recover()
+    `], { cwd: root, env: { HOME: root, IAPEER_ROOT: root } })
+    assert.equal(recovery.exitCode, 0, recovery.stderr.toString())
+    const [chat, id] = JSON.parse(recovery.stdout.toString())
+    assert.deepEqual([chat, id], ['123', 1])
+    deletes.push(id)
+    history.delete(id)
+  }
+  assert.deepEqual(violations, [])
+  assert.equal(drafts, 0)
+  if (mode === 'before') {
+    assert.deepEqual([...history.values()], ['Codex · <1s · 47,967 tokens', 'Answer', 'Codex · <1s · 50,001 tokens'])
+  } else {
+    assert.deepEqual([...history.values()], replies)
+    if (mode === 'after') assert.deepEqual(replies, ['Answer' + footer])
+    assert.deepEqual([...new Set(deletes)], [...statuses])
+    assert.equal(statuses.size, mode === 'adjacent' ? 2 : mode === 'statusFailure' ? 0 : 1)
+    assert(!edits.some(t => t.includes('SECOND')))
+  }
+  console.log(mode, { history: [...history.values()].map(t => t.length > 160 ? t.length : t), deletes, files })
+}
