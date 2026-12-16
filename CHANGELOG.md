@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Granular history begins at the initial public release (0.16.5); earlier work
 predates the public repository.
 
+## [0.31.9] - 2026-12-16
+
+### Added
+
+- Opt in one peer with `TELEGRAM_TEMPORARY_PEER` to show actions in a silent, temporary status without drafts. The first successful reply clears the status without waiting for deletion. Later actions do not reopen it until the next inbound message.
+- Ordinary text replies can show runtime, elapsed time and the latest observed context size at send time. Restart cleanup retries only authenticated temporary status IDs for the same bot and chat.
+
 ## [0.31.8] - 2026-12-16
 
 ### Fixed
