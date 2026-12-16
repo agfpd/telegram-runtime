@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Granular history begins at the initial public release (0.16.5); earlier work
 predates the public repository.
 
+## [0.31.6] - 2026-12-16
+
+### Fixed
+
+- Preserve public Russian and English Computer Use titles in Codex activity
+  instead of requiring every word to appear in a fixed UI dictionary.
+  Missing or rejected titles still fall back to "Run automation".
+
 ## [0.31.5] - 2026-12-16
 
 ### Fixed
