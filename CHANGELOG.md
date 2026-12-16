@@ -8,6 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Granular history begins at the initial public release (0.16.5); earlier work
 predates the public repository.
 
+## [0.31.8] - 2026-12-16
+
+### Fixed
+
+- Collapse completed activity messages to runtime, elapsed time and available prompt size, without retaining actions or receipts. Retry interrupted edits and recover acknowledged statuses on restart.
+
+### Added
+
+- Opt-in temporary activity previews for one peer in its owner chat, with an optional summary on ordinary text replies.
+
 ## [0.31.7] - 2026-12-16
 
 ### Fixed
