@@ -30,7 +30,7 @@ for (const line of (await Bun.file(path).text()).split('\n')) {
     for (const api of [before, candidate]) {
       const txt = api.renderActivity('Working', api.codexActivityParser(path)(row), true)
       console.log(txt)
-      if (api === candidate) assert(txt.includes('tail · grep · sed · Shell exit 0'))
+      if (api === candidate) assert(txt.endsWith('tail · grep · sed'))
     }
   }
   if (row.ordinal >= 3525) sample.push(line)

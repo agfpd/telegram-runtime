@@ -44,11 +44,13 @@ function command(item: any): Gesture[] {
   if (/iapeer/.test(cmd) && isSessionTransitionCommand(cmd)) return []
   const topics = typeof argv?.[0] === 'string' && /^(?:\/bin\/)?(?:zsh|bash|sh)$/.test(argv[0])
     ? commandTopics(cmd) : []
-  const status = Number.isInteger(item.exit_code) && item.exit_code >= 0 && item.exit_code <= 255
-    ? 'Shell exit ' + item.exit_code : item.status === 'failed' ? 'Shell failed' : 'Exit unknown'
-  return topics.length
-    ? [{ tool: 'In command', label: topics.join(' · ') + ' · ' + status, detail: true }]
-    : [{ tool: 'Shell', label: 'Run command · ' + status, detail: true }]
+  const code = item.exit_code
+  const status = Number.isSafeInteger(code) && code !== 0 ? 'Shell exit ' + code
+    : item.status === 'failed' ? 'Shell failed'
+    : code === 0 && item.status === 'completed' ? undefined : 'Exit unknown'
+  const topic = topics.length ? topics.join(' · ') : 'Run command'
+  return [{ tool: topics.length ? 'In command' : 'Shell',
+    label: status ? topic + ' · ' + status : topic, detail: true }]
 }
 
 function receipt(item: any): Gesture[] {

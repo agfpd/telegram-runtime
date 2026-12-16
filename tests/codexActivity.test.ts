@@ -93,3 +93,15 @@ test('requested channel cannot look like a confirmed route', () => {
   const text = renderActivity('Working', parser()(row(item)), true)
   expect(text).toBe('Working…\nIAP → alice · web (requested) · unknown')
 })
+
+test('only a completed zero exit hides the shell status', () => {
+  const shell = (status: string, exit_code?: number) => parser()(row({
+    type: 'CommandExecution', id: 'exec-shell', command: ['zsh', '-lc', 'git status'], status, exit_code,
+  }))[0].label
+  expect(shell('completed', 0)).toBe('git status')
+  expect(shell('failed', 2)).toBe('git status · Shell exit 2')
+  expect(shell('failed', 0)).toBe('git status · Shell failed')
+  expect(shell('failed')).toBe('git status · Shell failed')
+  expect(shell('completed')).toBe('git status · Exit unknown')
+  expect(shell('unknown', 0)).toBe('git status · Exit unknown')
+})

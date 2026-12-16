@@ -43,7 +43,7 @@ const api = {
       receipt('pending', { unconfirmed: true })
       receipt('failed', { ok: false })
       receipt('unknown', { ok: null })
-      done({ id: 'exec-1', type: 'CommandExecution', command: ['zsh', '-lc', 'tail SECRET | grep SECRET | sed SECRET'], exit_code: 0 })
+      done({ id: 'exec-1', type: 'CommandExecution', command: ['zsh', '-lc', 'tail SECRET | grep SECRET | sed SECRET'], status: 'completed', exit_code: 0 })
       checkpointActivity('mock')
     } else if (frames.length === 3) receipt('late')
   }
@@ -54,7 +54,7 @@ assert.equal(frames.length, 3)
 assert(!frames.join('').includes('SECRET'))
 if (process.argv[2] === 'after') {
   assert.deepEqual(frames[2].split('\n').slice(1), [
-    '▸ In command: tail · grep · sed · Shell exit 0',
+    '▸ In command: tail · grep · sed',
     'IAP → alice · telegram',
     'IAP → alice · telegram · queued',
     'IAP → alice · telegram · confirmation pending',
