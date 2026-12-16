@@ -31,3 +31,17 @@ start a status, so a late detail without further work can be absent. The active
 tail is bounded; collapse retains the latest nested action and six receipts with
 an overflow count. Public CUA titles outside the UI vocabulary fall back to a
 generic action. The transcript selector remains the existing cwd/mtime selector.
+
+## Command topics vs the original candidate
+
+For an isolated incremental comparison, export 797fc58 with dependencies linked
+as above and run `bun scripts/proof-command-topics.ts /path/to/797fc58 ROLLOUT`.
+The first 383 CommandExecution records are replayed through both parsers with
+one render per record. "named" counts any heading other than generic terminal
+command (including the old file-reading label); "lost" counts previously named
+rows now generic. No arguments are printed. The example command is ordinal
+3528, not the wrapper output 3529.
+
+"В команде" lists literal command positions, not steps proven to have run.
+Only the shell's exit code is shown. Parsing stops at unsupported syntax;
+multiline inputs, heredocs and inputs over 4096 UTF-16 units are skipped.

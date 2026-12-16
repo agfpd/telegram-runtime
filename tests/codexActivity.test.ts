@@ -31,7 +31,7 @@ test('mixed exec: native completions, identical distinct sends, replay dedup, qu
     expect(text).toContain('в очереди')
     expect(text).toContain('? · ошибка')
     expect(text).toContain('нет подтверждения')
-    expect(text).toContain('Запуск тестов')
+    expect(text).toContain('тесты Bun')
     expect(text).not.toContain('SECRET')
   }
 })

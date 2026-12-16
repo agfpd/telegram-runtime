@@ -1,3 +1,4 @@
+import { commandTopics } from './commandTopics.ts'
 import { NAME_RE } from './constants.ts'
 import { isSessionTransitionCommand } from './sessionTransitionGesture.ts'
 
@@ -41,15 +42,13 @@ function command(item: any): Gesture[] {
   const cmd = Array.isArray(argv) && (argv[1] === '-lc' || argv[1] === '-c') &&
     typeof argv[2] === 'string' ? argv[2] : ''
   if (/iapeer/.test(cmd) && isSessionTransitionCommand(cmd)) return []
-  const bin = commandHint(cmd)
-  const action = bin === 'git' ? 'Работа с Git'
-    : bin === 'rg' || bin === 'grep' || bin === 'find' ? 'Поиск'
-    : bin === 'cat' || bin === 'head' || bin === 'tail' ? 'Чтение файла'
-    : /^bun (?:run )?test(?:\s|$)/.test(cmd) ? 'Запуск тестов'
-    : 'Команда терминала'
-  const status = item.status === 'failed' || (Number.isInteger(item.exit_code) && item.exit_code !== 0)
-    ? 'ненулевой код или ошибка' : item.exit_code === 0 ? 'код 0' : 'запуск'
-  return [{ tool: action, label: bin ? bin + ' · ' + status : status, detail: true }]
+  const topics = typeof argv?.[0] === 'string' && /^(?:\/bin\/)?(?:zsh|bash|sh)$/.test(argv[0])
+    ? commandTopics(cmd) : []
+  const status = Number.isInteger(item.exit_code) && item.exit_code >= 0 && item.exit_code <= 255
+    ? 'код оболочки ' + item.exit_code : item.status === 'failed' ? 'ошибка оболочки' : 'без кода'
+  return topics.length
+    ? [{ tool: 'В команде', label: topics.join(' · ') + ' · ' + status, detail: true }]
+    : [{ tool: 'Команда терминала', label: status, detail: true }]
 }
 
 function receipt(item: any): Gesture[] {

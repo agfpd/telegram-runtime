@@ -70,7 +70,7 @@ function replay(next: boolean, example = false) {
     assert.equal(receipts, next ? 1 : 0)
     if (next) {
       assert(/IAP → [a-z0-9-]+ · telegram · транспорт подтвердил/.test(collapse))
-      assert(active.includes('Команда терминала'))
+      assert(active.includes('состояние Git · удалённые ссылки Git · метаданные npm'))
     }
     console.log(active, '\n' + collapse)
   }

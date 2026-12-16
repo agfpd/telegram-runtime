@@ -50,7 +50,7 @@ assert.equal(frames.length, 3)
 assert(!frames.join('').includes('SECRET'))
 if (process.argv[2] === 'after') {
   assert.equal(frames[2].match(/IAP → alice/g)?.length, 1)
-  assert(frames[2].includes('Запуск тестов'))
+  assert(frames[2].includes('тесты Bun'))
 } else assert(frames[1].includes('▸ exec'))
 TS
   env -i HOME="$root" PATH="$PATH" TELEGRAM_TYPING=0 TELEGRAM_TYPING_MIN_MS=250 \
