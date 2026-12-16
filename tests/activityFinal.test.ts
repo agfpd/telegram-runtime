@@ -30,3 +30,18 @@ test('restart edits only acknowledged statuses for this bot/chat, never sends or
     expect(edits.slice(1)).toContainEqual(['1', 2, summary])
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
+
+test('transient final edit retries the same summary on the same id only', async () => {
+  const edits: unknown[] = []
+  const journal = activityFinal('', { api: {
+    async editMessageText(...args: unknown[]) {
+      edits.push(args.slice(0, 3))
+      if (edits.length === 1) throw Error()
+    },
+  } } as any, '1', 1000, () => ({ tgCode: 429, retryAfter: 1, detail: '' }), () => {})
+  await journal.edit(3, 'Codex · 33s')
+  await Bun.sleep(100)
+  expect(edits.length).toBe(1)
+  await Bun.sleep(1400)
+  expect(edits).toEqual(Array(2).fill(['1', 3, 'Codex · 33s']))
+})

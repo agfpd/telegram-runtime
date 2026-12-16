@@ -34,7 +34,12 @@ export class ActivityWindow {
   private offsets = new Map<string, { ino: number; size: number }>()
   private turns = new Map<string, Set<string>>()
   private seen = new Set<string>()
+  private closedThrough = -Infinity
   constructor(readonly started: number) {}
+
+  // A queued preview row must not reopen a segment after an answer. Keep
+  // turn identity and the inbound fence: further work can share the turn.
+  checkpoint(now: number) { this.closedThrough = now }
 
   remember(path: string, st: { ino: number; size: number }) {
     this.offsets.set(path, { ino: st.ino, size: st.size })
@@ -65,7 +70,8 @@ export class ActivityWindow {
   // Byte provenance and native clocks are complementary: bootstrap snapshots
   // and delayed old completions can be appended AFTER the byte fence.
   current(rt: string, path: string, row: any): boolean {
-    if (!(timestamp(row) >= this.started)) return false
+    const at = timestamp(row)
+    if (!(at >= this.started) || at <= this.closedThrough) return false
     if (rt === 'opencode') {
       const start = row.properties?.part?.state?.time?.start
       return !(typeof start === 'number' && start < this.started)

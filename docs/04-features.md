@@ -18,6 +18,10 @@ While the agent works on a reply, the chat shows a typing indicator — as in a 
 
 Optionally the bridge shows what the agent is doing right now — which tools it's using, what step it's on. It's toggled straight from the chat with `/activity` (`on` / `off` / `status`). It's on by default; turn it off if you don't want it.
 
+A completed status is edited in place to one English line, e.g. `Codex · 33s · 47,967 tokens`. Time is the status lifetime; tokens are the most recent observed prompt size, not cumulative spend. Missing metrics are omitted. Pending edits are journaled locally (message ID and summary only); on restart an unfinished status reads `Interrupted`.
+
+Optional single-peer pilot: set `TELEGRAM_DRAFT_PEER` to one exact personality in the runtime environment and restart. Only its active owner DM uses a [temporary preview](https://core.telegram.org/bots/api#sendmessagedraft) (30s lifetime, refreshed after 20s). A preview failure disables previews for this turn, not normal replies. The last text chunk can carry one summary per active segment, timed up to outbound preparation. No separate footer for files, insufficient space, idle sends or mismatched runtime. Set `TELEGRAM_DRAFT_FOOTER=0` to hide the line, unset `TELEGRAM_DRAFT_PEER` to return to persistent statuses.
+
 ## Control commands from the chat
 
 You can manage the agent's session straight from Telegram:

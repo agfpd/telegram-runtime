@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { activityDraft, appendActivityFooter } from './activityDraft.ts'
 import { activityFinal } from './activityFinal.ts'
 import { Bot, Context, GrammyError, HttpError } from 'grammy'
 import { createHash, randomUUID } from 'crypto'
@@ -1582,6 +1583,11 @@ const activeWatchers = new Set<string>()
 // Series [activity → answer → activity] then reads top-to-bottom in real order:
 // статус1 ✓ → answer → статус2 (new, below). Keyed by personality; a callback is
 // registered only while a watcher with an active activity stream is live.
+const draftAnswers = new Map<string, {
+  bot: Bot
+  chat: string
+  begin: (runtime: string) => { summary: string; resume: () => void }
+}>()
 const activityCheckpoints = new Map<string, () => void>()
 
 // Signal the live activity watcher for `personality` (if any) to finalize+reset
@@ -2356,7 +2362,7 @@ type TranscriptReader = {
   live: () => boolean
   path: string
   poll: () => ToolEvent[]
-  contextTokens: () => number | null
+  contextTokens: (consume?: boolean) => number | null
 }
 
 // Mid-turn stale-binding self-heal gate (pure). A peer woken FRESH creates its
@@ -2505,7 +2511,11 @@ function createTranscriptReader(
     path,
     live: () => live,
     silent: () => guard?.silent() ?? false,
-    contextTokens: () => lastTokens,
+    contextTokens(consume = false) {
+      const value = lastTokens
+      if (consume) lastTokens = null
+      return value
+    },
     poll(): ToolEvent[] {
       try {
         const events: ToolEvent[] = []
@@ -2638,7 +2648,11 @@ async function watchPeerTurn(
   let frame = 0
   let renderedFrame = -1
   const append = (fresh: ToolEvent[]) => {
-    if (!allowSplashOnly && !frame && fresh.every(e => e.detail)) return
+    if (!allowSplashOnly && !frame) {
+      const first = fresh.findIndex(e => !e.detail)
+      if (first < 0) return
+      fresh = fresh.slice(first)
+    }
     events.push(...fresh)
     if (fresh.some(e => !e.detail)) {
       frame++
@@ -2659,7 +2673,11 @@ async function watchPeerTurn(
   let allowSplashOnly = true
   // Keyed on activityOn, not the reader: the reader may be born mid-turn (the
   // stale-binding rebind below), and checkpoints must already be honoured then.
-  if (activityOn) activityCheckpoints.set(target.personality, () => (checkpointRequested = true))
+  const draft = activityOn && target.personality === process.env.TELEGRAM_DRAFT_PEER &&
+    /^[1-9]\d*$/.test(chatId) && Number.isSafeInteger(Number(chatId))
+    ? activityDraft(bot, chatId, () => logActivity('draft.unavailable', { peer: target.personality }))
+    : null
+  if (activityOn && !draft) activityCheckpoints.set(target.personality, () => (checkpointRequested = true))
 
   const journal = activityJournal(bot, chatId, target.personality)
   const flush = async (active: boolean): Promise<void> => {
@@ -2669,11 +2687,19 @@ async function watchPeerTurn(
     if (!active) {
       if (statusMessageId === null) return
       const runtime = anchorTurnRuntime(startDefault, currentDefaultRuntime(target), deliveredRt)
-      const tokens = rt === runtime ? reader?.contextTokens() : null
+      const tokens = rt === runtime ? reader?.contextTokens(true) : null
       const text = renderActivity('', [], false, now - statusStartedAt, tokens, runtime)
       await journal.save(statusMessageId, text)
       if (now < throttledUntil) await sleep(throttledUntil - now)
       await journal.edit(statusMessageId, text)
+      return
+    }
+    if (draft) {
+      if (!statusStartedAt) statusStartedAt = allowSplashOnly ? started : now
+      if (now - lastEditAt < ACTIVITY_EDIT_INTERVAL_MS || !draft.ready(now, frame !== renderedFrame)) return
+      draft.show(renderActivity(splash, events, true), now)
+      lastEditAt = now
+      renderedFrame = frame
       return
     }
     if (frame === renderedFrame || now < throttledUntil || now - lastEditAt < ACTIVITY_EDIT_INTERVAL_MS) return
@@ -2729,6 +2755,10 @@ async function watchPeerTurn(
       if (reader) append(reader.poll())
     } catch {}
     await flush(false)
+    draft?.reset()
+    resetSegment()
+  }
+  function resetSegment() {
     statusMessageId = null
     statusStartedAt = 0 // статус2 re-anchors its duration on its own creation (v0.8)
     events.length = 0
@@ -2739,6 +2769,23 @@ async function watchPeerTurn(
     splash = pickSplash()
     logActivity('checkpoint', { peer: target.personality })
   }
+
+  if (draft) draftAnswers.set(target.personality, {
+    bot, chat: chatId,
+    begin(runtime) {
+      // No transcript I/O or API await on outbound. Take only already sampled
+      // metadata, once per segment, never borrow a different runtime's usage.
+      const now = Date.now()
+      window.checkpoint(now)
+      const tokens = reader?.contextTokens(true)
+      const summary = statusStartedAt && runtime === rt &&
+        process.env.TELEGRAM_DRAFT_FOOTER !== '0'
+        ? renderActivity('', [], false, now - statusStartedAt, tokens, runtime)
+        : ''
+      resetSegment()
+      return { summary, resume: draft.pause() }
+    },
+  })
 
   // Fast activity poller — decoupled from the typing cadence. Stops when the
   // pane loop marks the turn done. Gated on activityOn (not the reader): a peer
@@ -2760,7 +2807,7 @@ async function watchPeerTurn(
           }
           if (!fresh.length && (reader?.silent() || fenced)) {
             // Finish the real segment once; maintenance never creates a splash.
-            if (statusMessageId !== null) await finalizeAndReset()
+            if (statusMessageId !== null || (draft && statusStartedAt)) await finalizeAndReset()
             else if (events.length) await flush(true)
           } else await flush(true)
           await sleep(ACTIVITY_POLL_MS)
@@ -2842,6 +2889,8 @@ async function watchPeerTurn(
     }
   } finally {
     done = true
+    draftAnswers.delete(target.personality)
+    draft?.reset()
     if (activityLoop) await activityLoop.catch(() => logActivity('poll.error'))
     activeWatchers.delete(target.personality)
     activityCheckpoints.delete(target.personality)
@@ -4496,16 +4545,27 @@ async function sendOutboundToTelegram(ctx: RuntimeContext, envelope: IapEnvelope
     entities: formatted.entities.length,
     chunks: chunks.length,
   })
-  for (let i = 0; i < chunks.length; i++) {
-    await sendChunkResilient(bot, ctx.ownerUserId, chunks[i], { chunk: i + 1, of: chunks.length })
-  }
-  for (const filePath of envelope.attachments) {
-    await sendFileViaRawApi({ credential, chatId: ctx.ownerUserId, filePath })
+  const checkpoint = activityCheckpoints.get(envelope.fromPersonality)
+  const pilot = draftAnswers.get(envelope.fromPersonality)
+  const segment = pilot && pilot.bot.token === bot.token && pilot.chat === ctx.ownerUserId
+    ? pilot.begin(envelope.fromRuntime) : undefined
+  try {
+    if (segment?.summary && !envelope.attachments.length)
+      appendActivityFooter(chunks, segment.summary, MAX_TELEGRAM_TEXT)
+    for (let i = 0; i < chunks.length; i++) {
+      await sendChunkResilient(bot, ctx.ownerUserId, chunks[i], { chunk: i + 1, of: chunks.length })
+    }
+    for (const filePath of envelope.attachments) {
+      await sendFileViaRawApi({ credential, chatId: ctx.ownerUserId, filePath })
+    }
+  } finally {
+    segment?.resume()
   }
   // The answer has landed in the chat. Finalize+reset this peer's live activity
   // status so its stream doesn't stay stuck above the answer — the next tool call
   // opens a fresh status message below it (v0.7). Best-effort, never blocks.
-  checkpointActivity(envelope.fromPersonality)
+  if (checkpoint && activityCheckpoints.get(envelope.fromPersonality) === checkpoint)
+    checkpointActivity(envelope.fromPersonality)
   logOutbound('envelope.done', {
     from: envelope.fromPersonality,
     mode: formatted.entities.length > 0 ? 'formatted' : 'literal',
