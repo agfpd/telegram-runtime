@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Granular history begins at the initial public release (0.16.5); earlier work
 predates the public repository.
 
+## [0.31.7] - 2026-12-16
+
+### Fixed
+
+- Preserve native Computer Use titles without restricting their language,
+  grammar or subject. Mask links and recognizable sensitive values before
+  clipping. If no usable title remains, show only the tool name.
+
 ## [0.31.6] - 2026-12-16
 
 ### Fixed
