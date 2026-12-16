@@ -52,24 +52,29 @@ function formatError(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
 
-function processIsAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false
+// Only ESRCH proves absence. Unknown probe errors must not permit takeover.
+function pidAbsent(pid: number): boolean {
   try {
     process.kill(pid, 0)
-    return true
+    return false
   } catch (err) {
-    return errorCode(err) === 'EPERM'
+    return errorCode(err) === 'ESRCH'
   }
 }
 
-function readPsField(pid: number, field: 'lstart' | 'comm' | 'command'): string | null {
+class IdentityError extends Error {}
+
+function readPsField(pid: number, field: 'lstart' | 'comm' | 'command'): string {
   const result = spawnSync('/bin/ps', ['-ww', '-o', `${field}=`, '-p', String(pid)], {
     encoding: 'utf8',
     env: { ...process.env, LANG: 'C', LC_ALL: 'C' },
   })
-  if (result.error || result.status !== 0) return null
+  // Never log argv, stdout or stderr.
+  if (result.error) throw new IdentityError(`${field}:spawn=${errorCode(result.error) ?? 'unknown'}`)
+  if (result.status !== 0) throw new IdentityError(`${field}:exit=${result.status},signal=${result.signal ?? '-'}`)
   const value = result.stdout.trim()
-  return value || null
+  if (!value) throw new IdentityError(`${field}:empty`)
+  return value
 }
 
 /**
@@ -80,22 +85,31 @@ function readPsField(pid: number, field: 'lstart' | 'comm' | 'command'): string 
  * The start field is read twice around the other fields. If the PID is reused
  * during inspection, the two reads differ and the observation is discarded.
  */
-function readProcessIdentity(pid: number): ProcessIdentity | null {
-  if (!processIsAlive(pid)) return null
-  const startedBefore = readPsField(pid, 'lstart')
+function readProcessIdentity(pid: number): ProcessIdentity {
+  const started = readPsField(pid, 'lstart')
   const executable = readPsField(pid, 'comm')
   const command = readPsField(pid, 'command')
-  const startedAfter = readPsField(pid, 'lstart')
-  if (
-    !startedBefore ||
-    !executable ||
-    !command ||
-    !startedAfter ||
-    startedBefore !== startedAfter
-  ) {
-    return null
+  if (started !== readPsField(pid, 'lstart')) throw new IdentityError('lstart:changed')
+  return { started, executable, command }
+}
+
+// Boot only. Retry the entire self snapshot, never a partial field or a
+// contender's identity. No lock is published or removed until this succeeds.
+function identifySelf(ownerLabel: string): ProcessIdentity {
+  const failures: string[] = []
+  for (const delay of [0, 25, 75]) {
+    if (delay) Bun.sleepSync(delay)
+    try {
+      const identity = readProcessIdentity(process.pid)
+      if (failures.length) {
+        console.warn(`telegram-runtime: ${ownerLabel} self identity recovered pid=${process.pid} after ${failures.join('; ')}`)
+      }
+      return identity
+    } catch (err) {
+      failures.push(err instanceof IdentityError ? err.message : errorCode(err) ?? 'probe-error')
+    }
   }
-  return { started: startedBefore, executable, command }
+  throw new Error(`${ownerLabel} cannot identify current process ${process.pid}: ${failures.join('; ')}`)
 }
 
 function parseOwner(raw: string): ParsedOwner {
@@ -142,11 +156,13 @@ function looksLikeTelegramRuntime(identity: ProcessIdentity): boolean {
 function activePid(owner: ParsedOwner): number | null {
   if (owner.format === 'malformed') return null
   const pid = owner.format === 'legacy' ? owner.pid : owner.owner.pid
-  const actual = readProcessIdentity(pid)
-
-  // If a live PID cannot be inspected, fail closed: a transient `ps` problem
-  // must not let a second poller steal a genuinely live bot token.
-  if (!actual) return processIsAlive(pid) ? pid : null
+  if (pidAbsent(pid)) return null
+  let actual: ProcessIdentity
+  try {
+    actual = readProcessIdentity(pid)
+  } catch {
+    return pidAbsent(pid) ? null : pid
+  }
 
   if (owner.format === 'legacy') {
     // Migration from the old PID-only file: a live telegram-runtime still
@@ -230,10 +246,7 @@ function publishOwner(path: string, owner: LockOwnerV1): LockSnapshot | null {
 /** Acquire an identity-aware, process-lifetime lock at `path`. */
 export function acquireProcessLock(path: string, ownerLabel: string): ReleaseLock {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
-  const identity = readProcessIdentity(process.pid)
-  if (!identity) {
-    throw new Error(`${ownerLabel} cannot identify current process ${process.pid}`)
-  }
+  const identity = identifySelf(ownerLabel)
   const owner: LockOwnerV1 = {
     version: 1,
     pid: process.pid,

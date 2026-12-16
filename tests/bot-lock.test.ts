@@ -95,3 +95,61 @@ describe('identity-aware bot runtime lock', () => {
     }
   })
 })
+
+// Confine the ps fault to a disposable process; all other probes use real ps.
+test('self identification retries a complete snapshot; unknown live owner remains protected', () => {
+  const { dir, path } = tempLock()
+  const helper = join(dir, 'probe.ts')
+  try {
+    writeFileSync(helper, `
+      import { mock } from 'bun:test'
+      import { spawnSync } from 'child_process'
+      const original = spawnSync
+      let mode = process.argv[2]
+      mock.module('child_process', () => ({
+        spawnSync(...args) {
+          const [cmd, fields] = args
+          if (cmd === '/bin/ps') {
+            const self = fields.at(-1) === String(process.pid)
+            console.log(fields[2])
+            if (mode !== 'done' && fields[2] === 'comm=' && self === (mode !== 'foreign')) {
+              if (mode === 'once') mode = 'done'
+              return { status: 1, stdout: '', stderr: 'private' }
+            }
+          }
+          return original(...args)
+        }
+      }))
+      const { acquireProcessLock } = await import(${JSON.stringify(new URL('../src/botLock.ts', import.meta.url).href)})
+      try {
+        acquireProcessLock(${JSON.stringify(path)}, 'probe')()
+      } catch (error) {
+        console.error(error.message)
+        process.exitCode = 1
+      }
+    `)
+    const run = (mode: string) => Bun.spawnSync([process.execPath, helper, mode])
+    const once = run('once')
+    expect(once.exitCode).toBe(0)
+    expect(once.stdout.toString().trim().split('\n')).toEqual([
+      'lstart=', 'comm=', 'lstart=', 'comm=', 'command=', 'lstart=',
+    ])
+    expect(once.stderr.toString()).toContain('comm:exit=1')
+    expect(once.stderr.toString()).not.toContain('private')
+    expect(existsSync(path)).toBe(false)
+
+    const original = `${process.pid}\n`
+    writeFileSync(path, original)
+    const persistent = run('persistent')
+    expect(persistent.exitCode).toBe(1)
+    expect(persistent.stderr.toString()).toContain('cannot identify current process')
+    expect(persistent.stdout.toString().match(/comm=/g)).toHaveLength(3)
+    expect(readFileSync(path, 'utf8')).toBe(original)
+    const foreign = run('foreign')
+    expect(foreign.exitCode).toBe(1)
+    expect(foreign.stderr.toString()).toContain(`already owned by pid ${process.pid}`)
+    expect(readFileSync(path, 'utf8')).toBe(original)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
