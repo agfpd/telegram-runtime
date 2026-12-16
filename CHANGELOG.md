@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Granular history begins at the initial public release (0.16.5); earlier work
 predates the public repository.
 
+## [0.31.3] - 2026-12-16
+
+### Fixed
+
+- Retry the full process identity check on transient startup failures before
+  acquiring a bot lock. Report failed probes without logging command lines.
+  An uncertain owner identity still blocks a second poller.
+
 ## [0.31.2] - 2026-12-15
 
 ### Fixed
