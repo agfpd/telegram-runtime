@@ -22,7 +22,7 @@ const thread = '01a27c43-8692-76f1-8207-d5cc4192c93c'
 const path = homedir() + '/.codex/sessions/rollout-fixture-' + thread + '.jsonl'
 const target = { personality: 'mock', cwd: homedir(), runtime: 'codex' }
 writeFileSync(path, JSON.stringify({ type: 'session_meta', payload: { id: thread, cwd: target.cwd } }) + '\n')
-const append = (obj) => appendFileSync(path, JSON.stringify(obj) + '\n')
+const append = (obj) => appendFileSync(path, JSON.stringify({ timestamp: new Date().toISOString(), ...obj }) + '\n')
 const done = (item) => append({ type: 'event_msg', payload: { type: 'item_completed', thread_id: thread, turn_id: 't', item } })
 const receipt = (id, fields = {}) => done({ type: 'McpToolCall', id, server: 'iapeer', tool: 'send_to_peer', status: 'completed',
   arguments: { personality: 'alice', message: 'SECRET' },

@@ -18,6 +18,7 @@ import {
 import { homedir, tmpdir } from 'os'
 import { basename, dirname, extname, join } from 'path'
 import { spawn, spawnSync } from 'child_process'
+import { ActivityWindow, transcriptHeader } from './activityWindow.ts'
 import { AssessmentActivity } from './assessmentActivity.ts'
 import { AssessmentIngress, assessmentDir, assessmentEnabled } from './assessmentIngress.ts'
 import { selfInstall } from './selfInstall.ts'
@@ -2146,14 +2147,16 @@ export function claudeProjectDirName(cwd: string): string {
   return cwd.replace(/[^a-zA-Z0-9]/g, '-')
 }
 
-function latestJsonl(dir: string): string | null {
+function latestJsonl(dir: string, snapshot?: ActivityWindow): string | null {
   let best: { path: string; mtime: number } | null = null
   try {
     for (const e of readdirSync(dir, { withFileTypes: true })) {
       if (!e.isFile() || !e.name.endsWith('.jsonl')) continue
       const p = join(dir, e.name)
       try {
-        const m = statSync(p).mtimeMs
+        const st = statSync(p)
+        snapshot?.remember(p, st)
+        const m = st.mtimeMs
         if (!best || m > best.mtime) best = { path: p, mtime: m }
       } catch {}
     }
@@ -2163,11 +2166,11 @@ function latestJsonl(dir: string): string | null {
   return best?.path ?? null
 }
 
-function claudeTranscriptPath(cwd: string): string | null {
-  return latestJsonl(join(homedir(), '.claude', 'projects', claudeProjectDirName(cwd)))
+function claudeTranscriptPath(cwd: string, snapshot?: ActivityWindow): string | null {
+  return latestJsonl(join(homedir(), '.claude', 'projects', claudeProjectDirName(cwd)), snapshot)
 }
 
-function codexTranscriptPath(cwd: string): string | null {
+function codexTranscriptPath(cwd: string, snapshot?: ActivityWindow): string | null {
   const root = join(homedir(), '.codex', 'sessions')
   const want = cwd.replace(/\/+$/, '').toLowerCase()
   const cutoff = Date.now() - CODEX_SESSION_WINDOW_MS
@@ -2186,7 +2189,9 @@ function codexTranscriptPath(cwd: string): string | null {
         walk(p, depth + 1)
       } else if (e.isFile() && e.name.startsWith('rollout-') && e.name.endsWith('.jsonl')) {
         try {
-          const m = statSync(p).mtimeMs
+          const st = statSync(p)
+          snapshot?.remember(p, st)
+          const m = st.mtimeMs
           if (m >= cutoff) candidates.push({ path: p, mtime: m })
         } catch {}
       }
@@ -2196,8 +2201,7 @@ function codexTranscriptPath(cwd: string): string | null {
   candidates.sort((a, b) => b.mtime - a.mtime)
   for (const c of candidates) {
     try {
-      const firstLine = readFileSync(c.path, 'utf8').split('\n', 1)[0]
-      const meta = JSON.parse(firstLine)
+      const meta = transcriptHeader(c.path)
       const metaCwd = meta?.payload?.cwd ?? meta?.cwd
       if (typeof metaCwd === 'string' && metaCwd.replace(/\/+$/, '').toLowerCase() === want) {
         return c.path
@@ -2209,10 +2213,10 @@ function codexTranscriptPath(cwd: string): string | null {
 
 // rt defaults to the LIVE runtime (not target.runtime/default_runtime); createTranscriptReader
 // resolves it once and threads it so the path branch and the line parser cannot diverge.
-export function activeTranscriptPath(target: PeerRecord, rt: string = liveRuntime(target)): string | null {
+export function activeTranscriptPath(target: PeerRecord, rt: string = liveRuntime(target), snapshot?: ActivityWindow): string | null {
   if (!target.cwd) return null
-  if (rt === 'codex') return codexTranscriptPath(target.cwd)
-  if (rt === 'claude') return claudeTranscriptPath(target.cwd)
+  if (rt === 'codex') return codexTranscriptPath(target.cwd, snapshot)
+  if (rt === 'claude') return claudeTranscriptPath(target.cwd, snapshot)
   if (rt === 'opencode') return opencodeEventsPath(target)
   // Unknown runtimes must never borrow Claude's transcript from a shared cwd.
   // Each runtime needs an explicit, owner-agreed observation contract.
@@ -2368,6 +2372,7 @@ export function createOpencodeJournalParser(
 
 type TranscriptReader = {
   silent: () => boolean
+  live: () => boolean
   path: string
   poll: () => ToolEvent[]
   contextTokens: () => number | null
@@ -2381,12 +2386,13 @@ type TranscriptReader = {
 // and the whole first turn streams nothing. Decide whether the bound transcript
 // should be swapped for `candidate`:
 //   • no candidate, or candidate === bound → keep;
-//   • the bound file advanced since turn start → it PROVED itself live, keep
+//   • an active binding with current mtime stays pinned (caller passes null
+//     until a native start/action proves liveness);
 //     (a same-runtime session never legitimately swaps files mid-turn; runtime
 //     flips have their own rebind path);
 //   • otherwise rebind ONLY to a candidate whose mtime clears turnStart − grace
-//     — born for THIS turn. A dead file of a past session is never a rebind
-//     target (the web-runtime liveness gate, ported).
+//     — eligible for discovery, NOT proof of a new file. The reader separately
+//     fences the current turn even on a resumed, newly touched transcript.
 export function shouldRebindTranscript(
   boundPath: string | null,
   boundMtimeMs: number | null,
@@ -2422,14 +2428,19 @@ function mtimeMsOrNull(path: string): number | null {
 // parser dedups by `seq`; claude/codex transcripts never rotate.
 // The offset always advances to a newline boundary; a trailing partial line
 // (write in flight) is left for the next poll.
-export function createLineTail(path: string, fromStart = false, seed?: (end: number) => number): { poll: () => string[] } | null {
+export function createLineTail(
+  path: string,
+  fromStart = false,
+  seed?: (end: number, ino: number) => number,
+  cursors?: ActivityWindow,
+): { poll: () => string[] } | null {
   let offset = 0
   let ino = 0
   try {
     const st = statSync(path)
     offset = fromStart ? 0 : st.size
     ino = st.ino
-    if (!fromStart && seed) offset = seed(offset)
+    if (!fromStart && seed) offset = seed(offset, ino)
   } catch {
     return null
   }
@@ -2461,12 +2472,13 @@ export function createLineTail(path: string, fromStart = false, seed?: (end: num
             if (prev.ino === ino) out.push(...readFrom(path + '.1', offset, prev.size).lines)
           } catch {}
           ino = st.ino
-          offset = 0
+          offset = cursors?.offset(path, ino, st.size) ?? 0
         } else if (st.size < offset) {
-          offset = 0 // truncated in place
+          offset = cursors?.offset(path, ino, st.size) ?? 0 // truncated in place
         }
         const r = readFrom(path, offset, st.size)
         offset += r.consumed
+        if (r.consumed) cursors?.remember(path, { ino, size: offset })
         out.push(...r.lines)
         return out
       } catch {
@@ -2483,27 +2495,34 @@ export function createLineTail(path: string, fromStart = false, seed?: (end: num
 // null if no transcript can be located (→ activity silently disabled this turn).
 // Alongside gestures, each poll updates the latest context-token count seen
 // (contextTokens) for the v0.8 completion line — same parse pass, no extra read.
-// fromStart=true replays the file from byte 0 instead of seeking to EOF — used
-// ONLY by the stale-binding rebind, where the gate above guarantees the file was
-// born for this turn, so its whole content IS this turn's state to rebuild.
+// Initial bind is before dispatch. Later binds use that same byte fence,
+// including when no reader was available at dispatch time.
 function createTranscriptReader(
   target: PeerRecord,
-  isOperator?: (personality: string) => boolean,
-  rt: string = liveRuntime(target),
-  fromStart = false,
+  isOperator: ((personality: string) => boolean) | undefined,
+  rt: string,
+  window: ActivityWindow,
+  path: string | null,
+  initial = false,
 ): TranscriptReader | null {
-  const path = activeTranscriptPath(target, rt)
   if (!path) return null
   const oc = rt === 'opencode' ? createOpencodeJournalParser(isOperator, opencodeMcpClients(target)) : null
   const parse = oc ? oc.events : rt === 'codex' ? codexActivityParser(path) : claudeLineEvents
   const tokensOf = oc ? oc.tokens : rt === 'codex' ? codexContextTokens : claudeContextTokens
   const dir = assessmentDir(iapeerRoot())
   const guard = assessmentEnabled(dir) ? new AssessmentActivity(dir, rt, rt + '-' + target.personality, path) : null
-  const tail = createLineTail(path, fromStart, guard ? end => guard.seed(end) : undefined)
+  const tail = createLineTail(path, false, (end, ino) => {
+    const start = initial ? end : window.offset(path, ino, end)
+    const offset = guard && start ? guard.seed(start) : start
+    window.remember(path, { ino, size: offset })
+    return offset
+  }, window)
   if (!tail) return null
   let lastTokens: number | null = null
+  let live = false
   return {
     path,
+    live: () => live,
     silent: () => guard?.silent() ?? false,
     contextTokens: () => lastTokens,
     poll(): ToolEvent[] {
@@ -2520,7 +2539,14 @@ function createTranscriptReader(
             continue
           }
           if (guard?.hidden(obj as Record<string, unknown>)) continue
-          for (const e of parse(obj, isOperator)) events.push(e)
+          if (!window.current(rt, path, obj)) continue
+          const row = obj as Record<string, any>
+          if (rt === 'codex' && row.type === 'event_msg' && row.payload?.type === 'task_started') live = true
+          const gestures = parse(obj, isOperator)
+          if (gestures.length && window.first(rt, path, obj)) {
+            live = true
+            events.push(...gestures)
+          }
           const t = tokensOf(obj)
           if (t !== null) lastTokens = t
         }
@@ -2595,7 +2621,9 @@ async function watchPeerTurn(
   // both key off the SAME runtime.
   const startDefault = target.runtime
   let deliveredRt: string | undefined
+  let awaitingDelivery = !!delivery
   void delivery?.then(r => {
+    awaitingDelivery = false
     deliveredRt = r
   })
   let rt = anchorTurnRuntime(startDefault, undefined, undefined)
@@ -2603,7 +2631,10 @@ async function watchPeerTurn(
   // need native boundaries to avoid refreshing typing for subsequent maintenance.
   const observeAssessment = assessmentEnabled(assessmentDir(iapeerRoot()))
   const observe = activityOn || observeAssessment
-  let reader = observe ? createTranscriptReader(target, isOperator, rt) : null
+  const started = Date.now()
+  const window = new ActivityWindow(started)
+  let reader = observe ? createTranscriptReader(target, isOperator, rt, window,
+    activeTranscriptPath(target, rt, window), true) : null
   if (activityOn && !reader) {
     logActivity('reader.none', { peer: target.personality, runtime: rt, cwd: target.cwd })
   }
@@ -2754,7 +2785,6 @@ async function watchPeerTurn(
       })()
     : null
 
-  const started = Date.now()
   try {
     if (typingOn && !reader?.silent()) await bot.api.sendChatAction(chatId, 'typing').catch(() => {})
     while (Date.now() - started < TYPING_CAP_MS) {
@@ -2782,38 +2812,24 @@ async function watchPeerTurn(
             via: verified === deliveredRt ? 'delivered_to' : 'default-switch',
           })
           rt = verified
-          if (reader) {
-            // Re-tail the NEW runtime's transcript from its current EOF. Any
-            // gestures the new runtime emitted before this swap are deliberately
-            // lost — this channel is a live indicator, not a durable journal, and
-            // mixing two runtimes' events in one status message would be worse.
-            const next = createTranscriptReader(target, isOperator, rt)
-            // A failed re-create keeps the stale reader alive: a stale-but-open
-            // tail beats killing the channel outright mid-turn.
-            if (next) reader = next
-          }
+          // Never keep tailing the wrong runtime while its replacement is absent.
+          reader = null
         }
       }
-      // Stale-transcript self-heal (the fresh-wake race, found on web-runtime
-      // 17.07.2026): a peer woken FRESH births its new session .jsonl seconds
-      // AFTER this watcher bound "newest by mtime" — the bound file is the
-      // PREVIOUS session's corpse at EOF, so the whole first turn streams
-      // nothing and never recovers on its own. Every pane tick (3 s): while the
-      // bound file has not advanced past turn start (cheap stat — the scan
-      // stops firing the moment the binding proves itself live), re-resolve the
-      // newest transcript and, if a fresh-born one appeared, rebind FROM BYTE 0
-      // — replaying it rebuilds the turn state accumulated during the blind
-      // window. shouldRebindTranscript holds the full gate.
+      // A stale transcript may be touched without producing a new turn.
+      // Avoid pinning a stale file solely by mtime.
+      let rebound = false
       if (observe) {
         const boundPath = reader?.path ?? null
-        const boundMtime = boundPath ? mtimeMsOrNull(boundPath) : null
+        const boundMtime = reader?.live() && boundPath ? mtimeMsOrNull(boundPath) : null
         if (!reader || boundMtime === null || boundMtime < started) {
           const candidate = activeTranscriptPath(target, rt)
           const candidateMtime = candidate ? mtimeMsOrNull(candidate) : null
           if (shouldRebindTranscript(boundPath, boundMtime, candidate, candidateMtime, started)) {
-            const next = createTranscriptReader(target, isOperator, rt, true)
+            const next = createTranscriptReader(target, isOperator, rt, window, candidate)
             if (next) {
               reader = next
+              rebound = true
               logActivity('reader.rebind', {
                 peer: target.personality,
                 runtime: rt,
@@ -2835,7 +2851,9 @@ async function watchPeerTurn(
       }
       if (busy || Date.now() - started < TYPING_MIN_MS) {
         if (typingOn && !fenced && !reader?.silent()) await bot.api.sendChatAction(chatId, 'typing').catch(() => {})
-      } else {
+      } else if (!observe || (!rebound && (!awaitingDelivery || Date.now() - started >= IAP_SEND_TIMEOUT_MS))) {
+        // A slow wake may outlast the startup grace. Let the activity loop
+        // consume a late bind before collapse, without sending extra typing.
         break
       }
     }

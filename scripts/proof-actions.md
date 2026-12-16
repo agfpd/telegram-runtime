@@ -47,3 +47,20 @@ rows now generic. No arguments are printed. The example command is ordinal
 "In command" lists literal command positions, not steps proven to have run.
 Only the shell's exit code is shown. Parsing stops at unsupported syntax;
 multiline inputs, heredocs and inputs over 4096 UTF-16 units are skipped.
+
+## Wake / resume regression
+
+Run `bun scripts/proof-resume.ts "$base" [local-resume-rollout]` from the
+candidate. Optional recording: Dec 15 06:10:12.921Z inbound, old cutoff ordinal
+5558, first live actions through 5568. The offline counter never displays record
+contents. The independent synthetic A/B runs watchPeerTurn in isolated child
+homes with a Bot API spy. Before: 639 historical steps at a late bind. After:
+no old tool or receipt in **any** frame, including partial lines and a late
+completion from an old turn. Harness time is compressed.
+
+A file seen at dispatch has an inode/offset fence even outside the mtime window.
+The fresh-file path uses native time; an unknown restored large file without
+a fresh header has a bounded 2 MiB recovery suffix. Missing or invalid native
+timestamps fail closed. Codex discovery reads only the first line (1 MiB cap).
+The existing newest-matching-cwd selector is not an identity guarantee for
+parallel sessions sharing the same cwd. The watcher is not a durable log.

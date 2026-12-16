@@ -105,3 +105,18 @@ for (const n of [0, 1]) {
   console.log(n ? 'after' : 'before', { p50ms: ms[49], p95ms: ms[94],
     cpuMedianMs: cpu[n].sort((a, b) => a - b)[49] })
 }
+
+// Synthetic shell outcomes on the same production path. No command is run.
+for (const [status, exit_code, expected] of [
+  ['completed', 0, 'git status'], ['failed', 2, 'git status · Shell exit 2'],
+  ['failed', null, 'git status · Shell failed'], ['completed', null, 'git status · Exit unknown'],
+] as const) {
+  const thread_id = path.slice(-42, -6)
+  const events = candidate.codexActivityParser(path)({ type: 'event_msg', payload: {
+    type: 'item_completed', thread_id, turn_id: 'test', item: {
+      id: 'exec-test', type: 'CommandExecution', command: ['zsh', '-lc', 'git status'], exit_code, status,
+    },
+  } })
+  assert.equal(events[0]?.label, expected)
+  console.log(candidate.renderActivity('Working', events, true))
+}
