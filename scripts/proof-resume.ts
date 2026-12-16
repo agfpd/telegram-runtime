@@ -125,7 +125,7 @@ if (!['before', 'after'].includes(process.argv[3])) {
     assert.equal(leaks, 0)
     assert(frames.some(f => f.includes('EARLY') && f.includes('LATE')))
     assert(frames.every(f => (f.match(/EARLY/g)?.length ?? 0) <= 1))
-    assert(frames.at(-1)?.includes(' for '))
-    if (rt === 'codex') assert.equal(frames.at(-1)?.match(/IAP → live-peer/g)?.length, 1)
+    assert(/^(Codex|Claude Code|OpenCode) · [^\n]+$/.test(frames.at(-1)!))
+    if (rt === 'codex') assert(frames.some(f => f.includes('IAP → live-peer')))
   }
 }

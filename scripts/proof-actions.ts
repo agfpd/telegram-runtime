@@ -76,7 +76,7 @@ function replay(next: boolean, example = false) {
     const active = api.renderActivity('Working', events, true)
     assert.equal(receipts, 1)
     if (next) {
-      assert(/^IAP → [a-z0-9-]+ · telegram$/m.test(collapse))
+      assert(/^IAP → [a-z0-9-]+ · telegram$/m.test(active))
       assert(active.includes('git status · git ls-remote · npm view'))
     }
     console.log(active, '\n' + collapse)

@@ -8,7 +8,6 @@ import {
   codexContextTokens,
   renderActivity,
   skipStatusFlush,
-  pastTenseVerb,
   formatTurnDuration,
   pickSplash,
   claudeProjectDirName,
@@ -248,23 +247,11 @@ describe('renderActivity — splash header, per-line gestures, full collapse (v0
   test('active with no tools yet is just the splash header (shown instantly at turn start, v0.6)', () => {
     expect(renderActivity('Spinning', [], true)).toBe('Spinning…')
   })
-  test('final: collapse to claude-code finish "<past verb> for <duration>" (v0.8)', () => {
-    expect(renderActivity('Pondering', events, false, 32000)).toBe('Pondered for 32s')
-    expect(renderActivity('Churning', events, false, 82000)).toBe('Churned for 1m 22s')
-    // verb + time only — no step count, no "✓" (matches the owner's sample)
-    expect(renderActivity('Honking', events, false, 5000)).not.toContain('шаг')
-    expect(renderActivity('Honking', events, false, 5000)).not.toContain('✓')
-  })
-  test('final duration is independent of the step count', () => {
-    expect(renderActivity('Brewing', [{ tool: 'A' }], false, 45000)).toBe('Brewed for 45s')
-    expect(renderActivity('Brewing', [], false, 45000)).toBe('Brewed for 45s')
-  })
-  test('final appends context tokens when known, omits when null (v0.8)', () => {
-    expect(renderActivity('Churning', events, false, 82000, 680958)).toBe(
-      'Churned for 1m 22s · 680958 tokens',
-    )
-    expect(renderActivity('Pondering', events, false, 32000, null)).toBe('Pondered for 32s')
-    // active frame ignores duration/tokens entirely
+  test('final is English metadata only; missing measurements are omitted', () => {
+    expect(renderActivity('Whirring', events, false, 33000, 47967, 'codex')).toBe('Codex · 33s · 47,967 tokens')
+    expect(renderActivity('', events, false, 82000, null, 'claude')).toBe('Claude Code · 1m 22s')
+    expect(renderActivity('', events, false, 999, NaN, 'opencode')).toBe('OpenCode · <1s')
+    expect(renderActivity('', events, false, undefined, -1, 'bad\nname')).toBe('Activity')
     expect(renderActivity('Honking', [{ tool: 'A' }], true, 99000, 12345)).toBe('Honking…\n▸ A')
   })
   test('long active histories collapse older lines behind a leading "⋯"', () => {
@@ -275,37 +262,6 @@ describe('renderActivity — splash header, per-line gestures, full collapse (v0
     expect(lines[1]).toBe('⋯')
     expect(out.includes('▸ T0\n') || out.endsWith('▸ T0')).toBe(false) // oldest dropped
     expect(out.endsWith('▸ T39')).toBe(true) // newest kept
-  })
-})
-
-describe('pastTenseVerb — splash gerund → completion verb (v0.8)', () => {
-  test('regular -ing → -ed', () => {
-    expect(pastTenseVerb('Pondering')).toBe('Pondered')
-    expect(pastTenseVerb('Churning')).toBe('Churned')
-    expect(pastTenseVerb('Honking')).toBe('Honked')
-    expect(pastTenseVerb('Brewing')).toBe('Brewed')
-    expect(pastTenseVerb('Working')).toBe('Worked')
-  })
-  test('silent-e stems restore correctly ("+ed" re-adds the e)', () => {
-    expect(pastTenseVerb('Baking')).toBe('Baked')
-    expect(pastTenseVerb('Forging')).toBe('Forged')
-    expect(pastTenseVerb('Creating')).toBe('Created')
-    expect(pastTenseVerb('Ruminating')).toBe('Ruminated')
-    expect(pastTenseVerb('Vibing')).toBe('Vibed')
-  })
-  test('consonant+y → -ied, vowel+y → -ed', () => {
-    expect(pastTenseVerb('Shimmying')).toBe('Shimmied')
-    expect(pastTenseVerb('Moseying')).toBe('Moseyed')
-  })
-  test('irregulars overridden by hand', () => {
-    expect(pastTenseVerb('Thinking')).toBe('Thought')
-    expect(pastTenseVerb('Spinning')).toBe('Spun')
-    expect(pastTenseVerb('Doing')).toBe('Did')
-  })
-  test('result never keeps the "-ing" gerund suffix', () => {
-    for (let i = 0; i < 60; i++) {
-      expect(pastTenseVerb(pickSplash()).endsWith('ing')).toBe(false)
-    }
   })
 })
 

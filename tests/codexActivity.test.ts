@@ -24,8 +24,9 @@ test('mixed exec: native completions, identical distinct sends, replay dedup, qu
     row({ id: 'exec-a', type: 'CommandExecution', command: ['zsh', '-lc', 'bun test SECRET'], exit_code: 1 }),
   ].flatMap(read)
   expect(events.slice(1).every(e => e.detail)).toBe(true)
-  for (const active of [true, false]) {
-    const text = renderActivity('Working', events, active)
+  expect(renderActivity("", events, false)).toBe("Activity")
+  {
+    const text = renderActivity('Working', events, true)
     expect(text.match(/IAP → alice/g)).toHaveLength(5)
     expect(text.match(/^IAP → alice · telegram$/gm)).toHaveLength(2)
     expect(text).toContain('queued')
@@ -75,7 +76,7 @@ test('bounded plain text for bursts', () => {
   const read = parser()
   const many = Array.from({ length: 500 }, (_, i) => row(api(String(i)))).flatMap(read)
   expect(renderActivity('Working', many, true).length).toBeLessThanOrEqual(4096)
-  expect(renderActivity('Working', many, false)).toContain('+494')
+  expect(renderActivity('Working', many, false)).toBe('Activity')
 })
 
 test('acceptance takes priority over queue, unconfirmed is not failure; ids scoped to turn', () => {

@@ -44,17 +44,19 @@ const api = {
       receipt('failed', { ok: false })
       receipt('unknown', { ok: null })
       done({ id: 'exec-1', type: 'CommandExecution', command: ['zsh', '-lc', 'tail SECRET | grep SECRET | sed SECRET'], status: 'completed', exit_code: 0 })
-      checkpointActivity('mock')
-    } else if (frames.length === 3) receipt('late')
+      if (process.argv[2] === 'before') checkpointActivity('mock')
+    } else if (frames.length === 3) checkpointActivity('mock')
+    else if (frames.length === 4) receipt('late')
   }
 }
 await watchPeerTurn({ api }, 'local', target)
 console.log(process.argv[2], frames)
-assert.equal(frames.length, 3)
+assert.equal(frames.length, process.argv[2] === 'after' ? 4 : 3)
 assert(!frames.join('').includes('SECRET'))
 if (process.argv[2] === 'after') {
-  assert.deepEqual(frames[2].split('\n').slice(1), [
-    '▸ In command: tail · grep · sed',
+  assert.equal(frames[3], 'Codex · <1s')
+  assert(frames[2].includes('In command: tail · grep · sed'))
+  assert.deepEqual(frames[2].split('\n').filter(s => s.startsWith('IAP')), [
     'IAP → alice · telegram',
     'IAP → alice · telegram · queued',
     'IAP → alice · telegram · confirmation pending',

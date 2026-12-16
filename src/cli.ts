@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { activityFinal } from './activityFinal.ts'
 import { Bot, Context, GrammyError, HttpError } from 'grammy'
 import { createHash, randomUUID } from 'crypto'
 import {
@@ -2000,23 +2001,11 @@ export function codexContextTokens(obj: unknown): number | null {
   return typeof v === 'number' && v > 0 ? v : null
 }
 
-// Past-tense of a splash gerund for the completion line (v0.8): "Pondering" →
-// "Pondered", to mirror claude-code's TUI finish ("Churned for 1m 22s"). The
-// splash set is all "-ing" forms; strip "ing" and apply the regular rule
-// (consonant+y → "ied", else "+ed" — "+ed" also restores the silent-e of -ate/-e
-// stems, since "Bak"+"ed" = "Baked", "Forg"+"ed" = "Forged"). The handful of
-// English irregulars are overridden by hand.
-const PAST_TENSE_IRREGULAR: Record<string, string> = {
-  Doing: 'Did',
-  Spinning: 'Spun',
-  Thinking: 'Thought',
-}
-export function pastTenseVerb(gerund: string): string {
-  const override = PAST_TENSE_IRREGULAR[gerund]
-  if (override) return override
-  const stem = gerund.endsWith('ing') ? gerund.slice(0, -3) : gerund
-  if (/[^aeiou]y$/i.test(stem)) return `${stem.slice(0, -1)}ied`
-  return `${stem}ed`
+function runtimeLabel(rt?: string): string {
+  if (rt === 'codex') return 'Codex'
+  if (rt === 'claude') return 'Claude Code'
+  if (rt === 'opencode') return 'OpenCode'
+  return rt && /^[a-zA-Z0-9_-]{1,64}$/.test(rt) ? rt : 'Activity'
 }
 
 // Turn duration in the claude-code style: "45s", "1m 22s", "1h 5m 3s" (v0.8).
@@ -2097,30 +2086,22 @@ function gestureLine(e: ToolEvent): string {
 //           the (tail of the) gesture list, one per line, growing in realtime.
 //           With no tools yet it is just the splash — shown instantly at turn
 //           start, before the first tool_use (v0.6).
-//   final:  FULL collapse to one line in claude-code's finish style — the splash
-//           verb in PAST tense + the turn duration + the context size in tokens
-//           ("Pondered for 32s · 680958 tokens", v0.8). The gesture list is
-//           dropped except compact Codex completion details; durationMs is the status
-//           message's lifetime (creation → collapse); contextTokens is the raw
-//           context-occupancy count (window-independent) or null to omit it.
+//   final: metadata only. Never render gestures or receipts into a closed status.
 export function renderActivity(
   splash: string,
   events: ToolEvent[],
   active: boolean,
-  durationMs = 0,
+  durationMs?: number,
   contextTokens: number | null = null,
+  runtime?: string,
 ): string {
   if (!active) {
-    const base = `${pastTenseVerb(splash)} for ${formatTurnDuration(durationMs)}`
-    const summary = contextTokens != null ? `${base} · ${contextTokens} tokens` : base
-    // A checkpoint may beat the next active edit. Preserve transport metadata
-    // and the last nested action in the existing collapse, not another message.
-    const receipts = events.filter(e => e.receipt)
-    const action = events.filter(e => e.detail && !e.receipt).at(-1)
-    if (!receipts.length && !action) return summary
-    return [summary, ...(action ? [gestureLine(action)] : []),
-      ...(receipts.length > 6 ? ['⋯ +' + (receipts.length - 6)] : []),
-      ...receipts.slice(-6).map(gestureLine)].join('\n')
+    const parts = [runtimeLabel(runtime)]
+    if (durationMs != null && Number.isFinite(durationMs) && durationMs >= 0)
+      parts.push(durationMs < 1000 ? '<1s' : formatTurnDuration(durationMs))
+    if (contextTokens != null && Number.isSafeInteger(contextTokens) && contextTokens > 0)
+      parts.push(contextTokens.toLocaleString('en-US') + ' tokens')
+    return parts.join(' · ')
   }
   const head = `${splash}…`
   if (events.length === 0) return head
@@ -2602,6 +2583,11 @@ function currentDefaultRuntime(target: PeerRecord): string | undefined {
   }
 }
 
+function activityJournal(bot: Bot, chat: string, peer?: string) {
+  return activityFinal(iapeerRoot(), bot, chat, OUTBOUND_SEND_TIMEOUT_MS, classifyOutboundError,
+    event => event === 'collapsed' ? logActivity('edit', { peer, active: false, steps: 0 }) : logActivity(event, { peer }))
+}
+
 async function watchPeerTurn(
   bot: Bot,
   chatId: string,
@@ -2648,16 +2634,16 @@ async function watchPeerTurn(
   // duration shown in the completion line, v0.8). Reset per segment so статус2
   // after a checkpoint times its own lifetime, not the whole turn.
   let statusStartedAt = 0
-  // Details ride the next ordinary edit or collapse. A late receipt alone
-  // cannot trigger an API request (especially after an owner checkpoint).
+  // Details can update a live status but never reopen a closed one.
   let frame = 0
   let renderedFrame = -1
   const append = (fresh: ToolEvent[]) => {
+    if (!allowSplashOnly && !frame && fresh.every(e => e.detail)) return
     events.push(...fresh)
     if (fresh.some(e => !e.detail)) {
       frame++
       splash = pickSplash()
-    }
+    } else if (frame && fresh.length) frame++
   }
   let lastRendered = ''
   let lastEditAt = 0
@@ -2675,28 +2661,25 @@ async function watchPeerTurn(
   // stale-binding rebind below), and checkpoints must already be honoured then.
   if (activityOn) activityCheckpoints.set(target.personality, () => (checkpointRequested = true))
 
+  const journal = activityJournal(bot, chatId, target.personality)
   const flush = async (active: boolean): Promise<void> => {
-    if (!activityOn || !reader) return // events may be empty: the active frame is then splash-only
-    // v0.7 gates: no orphan "✓ 0 шагов", and post-checkpoint статус2 waits for a
-    // real tool call before it is opened (see skipStatusFlush).
-    if (active && frame === renderedFrame) return
+    if (!activityOn || (active && !reader)) return
     if (skipStatusFlush(active, statusMessageId !== null, frame > 0, allowSplashOnly)) return
-    const rendering = frame
-    // Completion line (active=false) shows this status's lifetime + the peer's
-    // current context size in tokens; both unused (0 / null) while active.
-    const durationMs = !active && statusStartedAt ? Date.now() - statusStartedAt : 0
-    const contextTokens = active ? null : reader.contextTokens()
-    const text = renderActivity(splash, events, active, durationMs, contextTokens)
-    if (active && text === lastRendered) return // skip "message is not modified"
     const now = Date.now()
-    if (active) {
-      // Throttle: honour any 429 backoff window and the ~1/sec per-chat ceiling.
-      if (now < throttledUntil || now - lastEditAt < ACTIVITY_EDIT_INTERVAL_MS) return
-    } else if (now < throttledUntil) {
-      // The collapse is the final frame — wait out the backoff so the chat never
-      // ends on a stale active state, then send it.
-      await sleep(throttledUntil - now)
+    if (!active) {
+      if (statusMessageId === null) return
+      const runtime = anchorTurnRuntime(startDefault, currentDefaultRuntime(target), deliveredRt)
+      const tokens = rt === runtime ? reader?.contextTokens() : null
+      const text = renderActivity('', [], false, now - statusStartedAt, tokens, runtime)
+      await journal.save(statusMessageId, text)
+      if (now < throttledUntil) await sleep(throttledUntil - now)
+      await journal.edit(statusMessageId, text)
+      return
     }
+    if (frame === renderedFrame || now < throttledUntil || now - lastEditAt < ACTIVITY_EDIT_INTERVAL_MS) return
+    const rendering = frame
+    const text = renderActivity(splash, events, true)
+    if (text === lastRendered) return
     try {
       if (statusMessageId === null) {
         const msg = await bot.api.sendMessage(
@@ -2706,7 +2689,8 @@ async function watchPeerTurn(
           AbortSignal.timeout(OUTBOUND_SEND_TIMEOUT_MS),
         )
         statusMessageId = msg.message_id
-        statusStartedAt = Date.now() // anchor for this segment's duration (v0.8)
+        statusStartedAt = Date.now()
+        await journal.save(statusMessageId, runtimeLabel(rt) + ' · Interrupted')
       } else {
         await bot.api.editMessageText(
           chatId,
@@ -2734,14 +2718,13 @@ async function watchPeerTurn(
     }
   }
 
-  // Collapse the CURRENT status to its completion line ("Pondered for 32s") IN
+  // Collapse the CURRENT status to its completion line ("Codex · 32s") IN
   // PLACE, then drop the message id and the running tally so the next tool call
   // opens a fresh status message below the answer the peer just sent (v0.7 — see
   // activityCheckpoints). No-op if no status exists yet (nothing is stuck above
   // the answer). One last poll first so any trailing WORK gesture lands in THIS
-  // segment, not the next. A native receipt can enrich this collapse.
+  // segment, not the next.
   const finalizeAndReset = async (): Promise<void> => {
-    if (statusMessageId === null) return
     try {
       if (reader) append(reader.poll())
     } catch {}
@@ -2859,15 +2842,15 @@ async function watchPeerTurn(
     }
   } finally {
     done = true
-    if (activityLoop) await activityLoop // let the in-flight poll/edit settle
+    if (activityLoop) await activityLoop.catch(() => logActivity('poll.error'))
     activeWatchers.delete(target.personality)
     activityCheckpoints.delete(target.personality)
-    if (activityOn && reader) {
+    if (activityOn) {
       // Capture any trailing tool calls (e.g. the final send_to_peer) then
       // collapse the status message to its single-line ✓ summary. If the turn
       // ended right after a checkpoint (no status open), flush(false) is a no-op.
       try {
-        append(reader.poll())
+        reader?.poll()
       } catch {}
       await flush(false)
     }
@@ -4826,6 +4809,7 @@ async function runCommand(): Promise<void> {
     const initial = makePollingGeneration(ctx, botKey, credential, 1)
     initialPollers.set(botKey, initial)
     bots.set(botKey, initial.bot)
+    void activityJournal(initial.bot, ctx.ownerUserId).recover()
   }
   installStdinEnvelopeReader(ctx)
   // Owner-facing fleet faces (Ф3): ONE SSE subscription serving approval cards (docs/17)

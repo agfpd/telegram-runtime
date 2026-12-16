@@ -34,7 +34,7 @@ function replay(api: typeof candidate, report = false) {
   }
   const final = api.renderActivity('Working', events, false)
   if (report) {
-    assert.equal(final, 'Worked for 1s')
+    assert.equal(final, 'Activity')
     console.log({ rows: rows.length, matched, unmatched: { key, credential, other }, final })
     if (api === candidate) assert.equal(matched, rows.length)
   }
