@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import { activityDraft, appendActivityFooter } from './activityDraft.ts'
-import { withTelegramReply } from './telegramReply.ts'
+import { telegramForward, withTelegramReply } from './telegramReply.ts'
 import { activityFinal } from './activityFinal.ts'
 import { Bot, Context, GrammyError, HttpError } from 'grammy'
 import { createHash, randomUUID } from 'crypto'
@@ -3740,7 +3740,11 @@ async function handleInboundMessage(args: {
   // Intercepted before alias expansion and IAP delivery so the peer-LLM never
   // sees `/activity`. The fromId === ownerUserId guard above already restricts
   // this to the human operator.
-  if (!args.attachment) {
+  // Forwarded content is attributed data, not a command from the owner.
+  // Even an unknown forward_origin variant must bypass control and aliases.
+  const message = args.telegramCtx.message
+  const origin = message?.forward_origin
+  if (origin == null && !args.attachment) {
     const activityCmd = parseActivityCommand(args.text)
     if (activityCmd) {
       await handleActivityCommand(args.bot, args.ctx.ownerUserId, target, activityCmd)
@@ -3804,29 +3808,26 @@ async function handleInboundMessage(args: {
     }
   }
 
-  // Operator slash-command expansion per §3.5 IAPeer DECISIONS.
-  //
-  // The source filter `fromId === ctx.ownerUserId` above already guarantees the
-  // message is from a human operator (Telegram-side identity), so the human-only
-  // condition of §3.5 is satisfied implicitly. Look up the target peer's profile
-  // and substitute the text if it matches an alias key.
-  //
-  // Reads the profile fresh on every inbound message so operator edits to
-  // the alias map take effect without restarting telegram-runtime. The alias
-  // source is the top-level expansion.aliases section — see resolveAliases().
-  const baseText = voiceTranscript !== null ? `🎤 [voice] ${voiceTranscript}` : args.text
-  let deliveredText = baseText
-  try {
-    const targetProfile = readPeerProfile(target.cwd)
-    deliveredText = expandAlias(baseText, resolveAliases(targetProfile))
-  } catch (err) {
-    // A malformed target profile must not block delivery — log and pass text as-is.
-    process.stderr.write(
-      `telegram-runtime: cannot read aliases for ${target.personality}: ${formatError(err)}\n`,
-    )
+  let deliveredText: string
+  if (origin != null) {
+    const forwarder = args.telegramCtx.from?.first_name || args.ctx.owner.personality
+    deliveredText = telegramForward(origin, forwarder, args.attachment ? message.caption ?? '' : args.text,
+      args.attachment?.kind, voiceTranscript)
+  } else {
+    // Read the profile fresh for operator aliases, never for quoted text.
+    const baseText = voiceTranscript !== null ? `🎤 [voice] ${voiceTranscript}` : args.text
+    deliveredText = baseText
+    try {
+      const targetProfile = readPeerProfile(target.cwd)
+      deliveredText = expandAlias(baseText, resolveAliases(targetProfile))
+    } catch (err) {
+      // A malformed target profile must not block delivery — log and pass text as-is.
+      process.stderr.write(
+        `telegram-runtime: cannot read aliases for ${target.personality}: ${formatError(err)}\n`,
+      )
+    }
   }
-
-  deliveredText = withTelegramReply(args.telegramCtx.message, deliveredText)
+  deliveredText = withTelegramReply(message, deliveredText)
 
   // Piggyback a slash-menu re-sync on owner interaction: the profile was just read, so
   // an alias/runtime edit reflects in the menu immediately (not only on the periodic

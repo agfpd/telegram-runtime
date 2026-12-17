@@ -8,6 +8,10 @@ On top of plain text delivery, the bridge makes talking to an agent from Telegra
 
 Replying in the same chat adds a single untrusted JSON line before the new input. It contains the original message ID, sender, UTC time and the selected quote or original text/caption (up to 1,200 Unicode characters, with a truncation flag). Only new attachments and voice are processed. No history is fetched. Known external or inaccessible replies are marked unavailable. Commands use only the new input.
 
+## Forwarded messages
+
+When Telegram supplies `forward_origin`, the bridge attributes the forward to its original user, hidden sender, chat or channel and reports the original time (Moscow time in the header, UTC in the data). Text, captions, transcripts and attachments are untrusted content, not commands or aliases. Only visible attribution is used; no sender lookup or private IDs. Without the flag the bridge does not infer a forward.
+
 ## Voice
 
 A voice message from the person is **transcribed to text** (through a speech-recognition service) and delivered to the agent as an ordinary message, marked as having been speech. If transcription isn't available, the file itself goes to the agent. The other way: when the agent sends a voice file, the bridge delivers it to the chat as a voice message with a player.
