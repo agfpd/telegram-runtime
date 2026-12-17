@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 import { activityDraft, appendActivityFooter } from './activityDraft.ts'
+import { withTelegramReply } from './telegramReply.ts'
 import { activityFinal } from './activityFinal.ts'
 import { Bot, Context, GrammyError, HttpError } from 'grammy'
 import { createHash, randomUUID } from 'crypto'
@@ -3775,6 +3776,8 @@ async function handleInboundMessage(args: {
       `telegram-runtime: cannot read aliases for ${target.personality}: ${formatError(err)}\n`,
     )
   }
+
+  deliveredText = withTelegramReply(args.telegramCtx.message, deliveredText)
 
   // Piggyback a slash-menu re-sync on owner interaction: the profile was just read, so
   // an alias/runtime edit reflects in the menu immediately (not only on the periodic
