@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Granular history begins at the initial public release (0.16.5); earlier work
 predates the public repository.
 
+## [0.31.10] - 2026-12-17
+
+### Changed
+
+- Temporary replies omit the “at send” label. Codex replies show remaining 5-hour and weekly percentages only for fresh, reported windows tied to this inbound.
+
 ## [0.31.9] - 2026-12-16
 
 ### Added

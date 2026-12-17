@@ -2370,7 +2370,77 @@ export function createOpencodeJournalParser(
   }
 }
 
+// One instance per temporary-answer reader. A cwd match alone can select
+// another CLI or a subagent. Require this inbound in the native user stream
+// before accepting a sample, even on a fresh-session replay.
+type Inbound = { owner: string; text: string }
+export class CodexRemaining {
+  private matched = false
+  private sampled = 0
+  private windows = new Map<number, { remaining: number; reset: number }>()
+
+  constructor(private inbound: Inbound) {}
+
+  observe(row: any) {
+    const p = row?.payload
+    if (!p) return
+    if (row.type === 'response_item' && p.role === 'user' && p.type === 'message') {
+      this.clear()
+      if (!Array.isArray(p.content)) return
+      for (const part of p.content) {
+        if (part?.type !== 'input_text' || typeof part.text !== 'string') continue
+        for (const raw of extractIapEnvelopes(part.text).envelopes) {
+          const e = parseIapEnvelope(raw)
+          if (e.fromRuntime !== 'telegram' || e.fromPersonality !== this.inbound.owner) continue
+          // The core may append one failover task marker inside <msg>.
+          // Compare the entire original body, including its own whitespace.
+          const body = e.message.replace(/\n\[iapeer taskId=[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\]$/, '')
+          if (e.message === this.inbound.text || body === this.inbound.text) this.matched = true
+        }
+      }
+      return
+    }
+    if (row.type !== 'event_msg') return
+    if (p.type === 'task_started' || p.type === 'task_complete' || p.type === 'turn_aborted') this.clear()
+    if (!this.matched || p.type !== 'token_count') return
+    // Replace, never merge. Missing data must not resurrect a previous plan.
+    this.windows.clear()
+    const limits = p.rate_limits
+    const at = typeof row.timestamp === 'string' ? Date.parse(row.timestamp) : NaN
+    if (limits?.limit_id !== 'codex' || !Number.isFinite(at) || at < this.sampled || at > Date.now()) return
+    this.sampled = at
+    const seen = new Set<number>()
+    for (const w of [limits.primary, limits.secondary]) {
+      const minutes = w?.window_minutes
+      if (minutes !== 300 && minutes !== 10080) continue
+      if (seen.has(minutes)) { this.windows.delete(minutes); continue }
+      seen.add(minutes)
+      const used = w.used_percent
+      const reset = w.resets_at * 1000
+      if (!Number.isFinite(used) || used < 0 || used > 100 ||
+          !Number.isSafeInteger(w.resets_at) || reset <= at || reset > at + minutes * 60000) continue
+      this.windows.set(minutes, { remaining: Number((100 - used).toFixed(6)), reset })
+    }
+  }
+
+  private clear() {
+    this.matched = false
+    this.windows.clear()
+  }
+
+  render(now: number) {
+    if (now < this.sampled || now - this.sampled >= 60_000) return ''
+    const parts = []
+    for (const minutes of [300, 10080]) {
+      const w = this.windows.get(minutes)
+      if (w && w.reset > now) parts.push((minutes === 300 ? '5h ' : '7d ') + w.remaining + '%')
+    }
+    return parts.join(' · ')
+  }
+}
+
 type TranscriptReader = {
+  remaining?: CodexRemaining
   silent: () => boolean
   live: () => boolean
   path: string
@@ -2503,6 +2573,7 @@ function createTranscriptReader(
   rt: string,
   window: ActivityWindow,
   path: string | null,
+  inbound?: Inbound,
   initial = false,
 ): TranscriptReader | null {
   if (!path) return null
@@ -2520,7 +2591,16 @@ function createTranscriptReader(
   if (!tail) return null
   let lastTokens: number | null = null
   let live = false
+  let remaining: CodexRemaining | undefined
+  if (rt === 'codex' && inbound) {
+    try {
+      const meta = transcriptHeader(path)?.payload
+      if (meta?.source === 'cli' && meta.model_provider === 'openai' && meta.cwd === target.cwd)
+        remaining = new CodexRemaining(inbound)
+    } catch {}
+  }
   return {
+    remaining,
     path,
     live: () => live,
     silent: () => guard?.silent() ?? false,
@@ -2546,6 +2626,7 @@ function createTranscriptReader(
           if (!window.current(rt, path, obj)) continue
           const row = obj as Record<string, any>
           if (rt === 'codex' && row.type === 'event_msg' && row.payload?.type === 'task_started') live = true
+          remaining?.observe(row)
           const gestures = parse(obj, isOperator)
           if (gestures.length && window.first(rt, path, obj)) {
             live = true
@@ -2617,6 +2698,7 @@ async function watchPeerTurn(
   target: PeerRecord,
   isOperator?: (personality: string) => boolean,
   delivery?: Promise<string | undefined>,
+  inbound?: Inbound,
 ): Promise<void> {
   const typingOn = process.env.TELEGRAM_TYPING !== '0'
   const activityOn = activityEnabledForPeer(target)
@@ -2646,7 +2728,7 @@ async function watchPeerTurn(
   const started = Date.now()
   const window = new ActivityWindow(started)
   let reader = observe ? createTranscriptReader(target, isOperator, rt, window,
-    activeTranscriptPath(target, rt, window), true) : null
+    activeTranscriptPath(target, rt, window), temporary ? inbound : undefined, true) : null
   if (activityOn && !reader) {
     logActivity('reader.none', { peer: target.personality, runtime: rt, cwd: target.cwd })
   }
@@ -2720,7 +2802,10 @@ async function watchPeerTurn(
       if (runtime !== rt || maintenance || process.env.TELEGRAM_DRAFT_FOOTER === '0') return ''
       // Last observed context, not total usage. No transcript read or API
       // wait here, no edit to a delivered answer when more work follows.
-      return renderActivity('', [], false, Date.now() - started, reader?.contextTokens(), runtime) + ' · at send'
+      const now = Date.now()
+      const base = renderActivity('', [], false, now - started, reader?.contextTokens(), runtime)
+      const limits = reader?.remaining?.render(now)
+      return limits ? base + ' · ' + limits : base
     },
   })
   const flush = async (active: boolean): Promise<void> => {
@@ -2915,7 +3000,7 @@ async function watchPeerTurn(
           const candidate = activeTranscriptPath(target, rt)
           const candidateMtime = candidate ? mtimeMsOrNull(candidate) : null
           if (shouldRebindTranscript(boundPath, boundMtime, candidate, candidateMtime, started)) {
-            const next = createTranscriptReader(target, isOperator, rt, window, candidate)
+            const next = createTranscriptReader(target, isOperator, rt, window, candidate, temporary ? inbound : undefined)
             if (next) {
               reader = next
               rebound = true
@@ -3690,7 +3775,9 @@ async function handleInboundMessage(args: {
       .map(p => p.personality),
   )
   const isOperator = (personality: string): boolean => operatorTargets.has(personality)
-  void watchPeerTurn(args.bot, args.ctx.ownerUserId, target, isOperator, delivered)
+  void watchPeerTurn(args.bot, args.ctx.ownerUserId, target, isOperator, delivered, {
+    owner: args.ctx.owner.personality, text: deliveredText || '(message)',
+  })
 }
 
 // ─── Slash-menu auto-registration (setMyCommands) ────────────────────────────

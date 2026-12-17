@@ -6,7 +6,7 @@ import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
 if (!process.argv[3]) {
-  for (const mode of ['before', 'after', 'multiple', 'off', 'files', 'long', 'none', 'failed', 'late', 'restart', 'adjacent', 'stalled', 'statusFailure', 'foreign']) {
+  for (const mode of ['before', 'after', 'immediate', 'multiple', 'off', 'files', 'long', 'none', 'failed', 'late', 'restart', 'adjacent', 'stalled', 'statusFailure', 'foreign']) {
     const root = mkdtempSync(join(tmpdir(), 'tg-status-'))
     try {
       const src = mode === 'before' ? resolve(process.argv[2]) : process.cwd()
@@ -34,9 +34,11 @@ if (!process.argv[3]) {
   writeFileSync(join(root, 'peers-profiles.json'), JSON.stringify({ version: 1, peers: [target] }))
   const append = (type: string, payload: any) => appendFileSync(path,
     JSON.stringify({ timestamp: new Date().toISOString(), type, payload }) + '\n')
-  append('session_meta', { cwd: root, id: thread })
+  append('session_meta', { cwd: root, id: thread, source: 'cli', model_provider: 'openai' })
   const action = (name: string) => append('response_item', { type: 'function_call', name, call_id: name })
   const tokens = (input_tokens: number) => append('event_msg', { type: 'token_count',
+    rate_limits: { limit_id: 'codex', primary: { window_minutes: 10080, used_percent: 70,
+      resets_at: Math.floor(Date.now() / 1000) + 3600 }, secondary: null },
     info: { last_token_usage: { input_tokens }, total_token_usage: { input_tokens: 999999 } } })
   const history = new Map<number, string>()
   const statuses = new Set<number>()
@@ -93,12 +95,15 @@ if (!process.argv[3]) {
   const ctx = { ownerUserId: '123', bots: new Map([['mockbot', bot]]), credentials: new Map([['mockbot', { token: 'fake' }]]) }
   const answer = (message: string, attachments: string[] = []) =>
     sendOutboundToTelegram(ctx, { message, attachments, fromPersonality: 'mock', fromRuntime: 'codex' })
-  const start = () => watchPeerTurn(bot, '123', target)
+  const start = () => watchPeerTurn(bot, '123', target, undefined, undefined, { owner: 'owner', text: 'Hello' })
+  if (mode === 'immediate') tokens(999) // previous work, before the watcher
   const job = start()
+  append('response_item', { type: 'message', role: 'user', content: [{ type: 'input_text',
+    text: '<iap from="owner" runtime="telegram"><msg>Hello\n[iapeer taskId=01234567-0123-4567-89ab-0123456789ab]</msg></iap>' }] })
   action('FIRST')
-  tokens(47967)
+  if (mode !== 'immediate') tokens(47967)
   await Bun.sleep(90)
-  const footer = '\n\nCodex · <1s · 47,967 tokens · at send'
+  const footer = '\n\nCodex · <1s · 47,967 tokens · 7d 30%'
   if (!['late', 'statusFailure'].includes(mode)) assert(edits.some(t => t.includes('FIRST')))
   if (mode === 'failed') {
     await assert.rejects(answer('Bad'))
@@ -136,7 +141,7 @@ if (!process.argv[3]) {
     assert.deepEqual(deletes, [1])
     assert(history.get(3)?.includes('NEW') && !history.get(3)?.includes('FIRST'))
     await answer('Second')
-    assert.deepEqual(replies, ['First' + footer, 'Second\n\nCodex · <1s · 123 tokens · at send'])
+    assert.deepEqual(replies, ['First' + footer, 'Second\n\nCodex · <1s · 123 tokens'])
     await next
   } else if (mode !== 'none') {
     await answer('**Answer**')
@@ -148,7 +153,7 @@ if (!process.argv[3]) {
     if (mode === 'multiple' || mode === 'off') {
       await answer('Next')
       assert.deepEqual(replies, mode === 'off' ? ['Answer', 'Next'] :
-        ['Answer' + footer, 'Next\n\nCodex · <1s · 50,001 tokens · at send'])
+        ['Answer' + footer, 'Next\n\nCodex · <1s · 50,001 tokens · 7d 30%'])
     }
     if (mode === 'stalled') release()
   }
@@ -180,6 +185,7 @@ if (!process.argv[3]) {
     assert.deepEqual([...history.values()], ['Codex · <1s · 47,967 tokens', 'Answer', 'Codex · <1s · 50,001 tokens'])
   } else {
     assert.deepEqual([...history.values()], replies)
+    if (mode === 'immediate') assert.deepEqual(replies, ['Answer\n\nCodex · <1s'])
     if (mode === 'after') assert.deepEqual(replies, ['Answer' + footer])
     assert.deepEqual([...new Set(deletes)], [...statuses])
     assert.equal(statuses.size, mode === 'adjacent' ? 2 : mode === 'statusFailure' ? 0 : 1)
