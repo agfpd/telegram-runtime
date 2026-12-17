@@ -56,7 +56,7 @@ import {
 } from './approvalCard.ts'
 import { NotifierCards, isInfrastructure, incidentOf, renderIncident } from './notifierCard.ts'
 import { buildNoticeText } from './noticeCard.ts'
-import { commandHint, completedActions, computerAction, type Gesture } from './codexActivity.ts'
+import { commandHint, completedActions, computerAction, nativeId, type Gesture } from './codexActivity.ts'
 import { isSessionTransitionCommand } from './sessionTransitionGesture.ts'
 import { chunkFormatted, entitiesDelivered, formatOutbound, plainFallback, type Formatted, type OutEntity } from './outboundFormat.ts'
 // NAME_RE / RUNTIME / IAPEER_DIR / PEER_PROFILE_FILE are the shared ecosystem
@@ -1987,16 +1987,20 @@ export function codexLineEvents(
     // Intent is not a receipt. Native completions also cover indirect/batched sends.
     if (isOutboundGesture(p.name)) return []
     if (p.name === 'js' && p.namespace === 'mcp__cua_repl') return [computerAction(p.arguments)]
-    if (p.name === 'js') return [{ tool: 'JavaScript' }]
+    if (typeof p.namespace === 'string' && p.namespace.startsWith('mcp__')) {
+      const server = p.namespace.slice(5)
+      return nativeId(server) && nativeId(p.name) ? [{ tool: server + '.' + p.name }] : []
+    }
     const label = codexCallLabel(p.name, p.arguments)
     if (label === null) return []
     const tool = shortToolName(p.name)
+    if (!nativeId(tool)) return []
     return [label ? { tool, label } : { tool }]
   }
   if ((t === 'custom_tool_call' || t === 'local_shell_call') && typeof p.name === 'string') {
-    if (p.name === 'exec') return [{ tool: 'JavaScript' }]
     if (hideSendGesture(p.name, undefined, isOperator)) return [] // operator-bound (v0.8.1/.2)
-    return [{ tool: shortToolName(p.name) }]
+    const tool = shortToolName(p.name)
+    return nativeId(tool) ? [{ tool }] : []
   }
   if (t === 'local_shell_call') return [{ tool: 'shell' }]
   if (t === 'tool_search_call') return [{ tool: 'tool_search' }]
@@ -2004,9 +2008,27 @@ export function codexLineEvents(
   return []
 }
 
-export function codexActivityParser(path: string) {
-  const completed = completedActions(path)
-  return (row: any) => row?.type === 'event_msg' ? completed(row) : codexLineEvents(row)
+export function codexActivityParser(path: string, isOperator?: (peer: string) => boolean) {
+  // Nested exec-* completions carry a thread and turn, but no parent
+  // call_id. Defer the wrapper until its output. If calls overlap, prefer
+  // omitting ambiguous wrappers over duplicating a real nested action.
+  const wrappers = new Set<string>()
+  const completed = completedActions(path, () => wrappers.clear(), isOperator)
+  return (row: any): ToolEvent[] => {
+    const p = row?.payload
+    if (row?.type === 'event_msg') {
+      if (p?.type === 'task_started' || p?.type === 'task_complete' || p?.type === 'turn_aborted') wrappers.clear()
+      return completed(row)
+    }
+    if (row?.type === 'response_item' && typeof p?.call_id === 'string' && p.call_id && p.call_id.length <= 160) {
+      if (p.type === 'custom_tool_call' && p.name === 'exec') {
+        wrappers.add(p.call_id)
+        return []
+      }
+      if (p.type === 'custom_tool_call_output' && wrappers.delete(p.call_id)) return [{ tool: 'exec', detail: true }]
+    }
+    return codexLineEvents(row, isOperator)
+  }
 }
 
 // Codex equivalent of claudeContextTokens (v0.8). Codex emits token_count
@@ -2097,6 +2119,7 @@ export function skipStatusFlush(
 // feature — they show the substance of each call (see toolLabel) — so they are
 // preserved, never stripped wholesale.
 function gestureLine(e: ToolEvent): string {
+  if (e.detail && e.tool === 'Ran' && e.label) return '▸ Ran ' + e.label
   if (e.receipt) return e.tool + ' · ' + e.label
   return e.label ? `▸ ${e.tool}: ${e.label}` : `▸ ${e.tool}`
 }
@@ -2595,7 +2618,7 @@ function createTranscriptReader(
 ): TranscriptReader | null {
   if (!path) return null
   const oc = rt === 'opencode' ? createOpencodeJournalParser(isOperator, opencodeMcpClients(target)) : null
-  const parse = oc ? oc.events : rt === 'codex' ? codexActivityParser(path) : claudeLineEvents
+  const parse = oc ? oc.events : rt === 'codex' ? codexActivityParser(path, isOperator) : claudeLineEvents
   const tokensOf = oc ? oc.tokens : rt === 'codex' ? codexContextTokens : claudeContextTokens
   const dir = assessmentDir(iapeerRoot())
   const guard = assessmentEnabled(dir) ? new AssessmentActivity(dir, rt, rt + '-' + target.personality, path) : null
@@ -2772,7 +2795,7 @@ async function watchPeerTurn(
     if (fresh.some(e => !e.detail)) {
       frame++
       splash = pickSplash()
-    } else if (frame && fresh.length) frame++
+    } else if ((frame || allowSplashOnly) && fresh.length) frame++
   }
   let lastRendered = ''
   let lastEditAt = 0
@@ -3848,6 +3871,7 @@ async function handleInboundMessage(args: {
       .filter(p => p.intelligence === 'natural')
       .map(p => p.personality),
   )
+  operatorTargets.add(args.ctx.owner.personality)
   const isOperator = (personality: string): boolean => operatorTargets.has(personality)
   void watchPeerTurn(args.bot, args.ctx.ownerUserId, target, isOperator, delivered, {
     owner: args.ctx.owner.personality, text: deliveredText || '(message)',

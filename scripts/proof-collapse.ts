@@ -92,8 +92,8 @@ if (!process.argv[3]) {
     if (mode === 'before') assert(finals[0][1].includes('IAP →'))
     else {
       assert.deepEqual(finals, [[1, 'Codex · <1s · 47,967 tokens'], [3, 'Codex · <1s · 50,001 tokens']])
-      assert(edits.some(([, t]) => t.includes('IAP →')))
-      assert(!edits.some(([id, t]) => id === 3 && /FIRST|IAP/.test(t)))
+      assert(edits.some(([, t]) => t.includes('iapeer.send_to_peer')))
+      assert(!edits.some(([id, t]) => id === 3 && /FIRST|iapeer/.test(t)))
     }
   } else {
     console.log(mode, { drafts: drafts.length, messages })
@@ -102,8 +102,8 @@ if (!process.argv[3]) {
       ['Answer\n\nCodex · <1s · 47,967 tokens', 'Next\n\nCodex · <1s · 50,001 tokens', 'Adjacent'])
     if (mode === 'failed') assert.equal(drafts.length, 1)
     if (mode === 'pilot') {
-      assert(drafts.some(([id, t]) => id === drafts[0][0] && t.includes('FIRST') && t.includes('IAP →')))
-      assert(drafts.some(([id, t]) => id !== drafts[0][0] && t.includes('SECOND') && !/FIRST|IAP/.test(t)))
+      assert(drafts.some(([id, t]) => id === drafts[0][0] && t.includes('FIRST') && t.includes('iapeer.send_to_peer')))
+      assert(drafts.some(([id, t]) => id !== drafts[0][0] && t.includes('SECOND') && !/FIRST|iapeer/.test(t)))
     }
   }
 }

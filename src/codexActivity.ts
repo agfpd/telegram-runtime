@@ -4,7 +4,7 @@ import { isSessionTransitionCommand } from './sessionTransitionGesture.ts'
 
 export type Gesture = { tool: string; label?: string; detail?: true; receipt?: true }
 
-const name = (x: unknown) => typeof x === 'string' && NAME_RE.test(x) ? x : undefined
+const name = (x: unknown) => nativeId(x) && NAME_RE.test(x) ? x : undefined
 
 // Only the native public title is eligible. Topics ("API key", "credentials",
 // etc.) are ordinary text, not evidence of a secret. Remove value-shaped
@@ -63,9 +63,21 @@ export function computerAction(args: unknown): Gesture {
   return { tool }
 }
 
-// Return constants only. The command itself may contain credentials, including argv[0].
+// Reject links, paths, controls and token-shaped strings even in forged
+// protocol fields. argv[0] has a stricter grammar than a native tool id.
+export function nativeId(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-zA-Z][a-zA-Z0-9_-]{0,47}$/.test(value) &&
+    !opaque.test(value) && !/^(?:sk|pk|gh[pousr]|xox[baprs]|github_pat|glpat|npm|pypi)[-_]/i.test(value) &&
+    !/(?:secret|password|passwd|bearer|api[-_]?key|private[-_]?key|access[-_]?token)/i.test(value)
+}
+
+// Only the literal, unquoted executable at the start. Never recover a name
+// from an expansion, assignment, quoted string, path, alias or argument.
 export function commandHint(cmd: string): string | undefined {
-  return /^(?:git|bun|npm|tsc|rg|grep|ls|cat|sed|head|tail|find|wc|printf|pwd|diff|node|python3|curl)(?=\s|$)/.exec(cmd.trimStart())?.[0]
+  if (cmd.length > 4096 || /[\r\n\0]/.test(cmd)) return
+  const first = /^[ \t]*([a-z][a-z0-9_-]{0,47})(?=[ \t]|$)/.exec(cmd)?.[1]
+  if (!nativeId(first) || field.test(first) || /(?:\d[a-z_-]*){4}/.test(first)) return
+  return first
 }
 
 function command(item: any): Gesture[] {
@@ -73,24 +85,33 @@ function command(item: any): Gesture[] {
   const cmd = Array.isArray(argv) && (argv[1] === '-lc' || argv[1] === '-c') &&
     typeof argv[2] === 'string' ? argv[2] : ''
   if (/iapeer/.test(cmd) && isSessionTransitionCommand(cmd)) return []
-  const topics = typeof argv?.[0] === 'string' && /^(?:\/bin\/)?(?:zsh|bash|sh)$/.test(argv[0])
-    ? commandTopics(cmd) : []
+  const shell = Array.isArray(argv) && typeof argv[0] === 'string' && /^(?:\/bin\/)?(?:zsh|bash|sh)$/.test(argv[0])
+  const topics = shell ? commandTopics(cmd) : []
+  if (!topics.length) {
+    const direct = Array.isArray(argv) && typeof argv[0] === 'string' && !/\s/.test(argv[0]) ? argv[0] : ''
+    const program = shell ? commandHint(cmd) : commandHint(direct)
+    if (program) topics.push(program)
+  }
   const code = item.exit_code
   const status = Number.isSafeInteger(code) && code !== 0 ? 'Shell exit ' + code
     : item.status === 'failed' ? 'Shell failed'
     : code === 0 && item.status === 'completed' ? undefined : 'Exit unknown'
-  const topic = topics.length ? topics.join(' · ') : 'Run command'
-  return [{ tool: topics.length ? 'In command' : 'Shell',
-    label: status ? topic + ' · ' + status : topic, detail: true }]
+  // A compound command can short-circuit; its literal topics do not
+  // establish which individual subcommands actually ran.
+  const simple = topics.length === 1 && !/[;&|]/.test(cmd)
+  const tool = simple ? 'Ran' : 'CommandExecution'
+  const label = [...topics, status].filter(Boolean).join(' · ')
+  return [{ tool, ...(label ? { label } : {}), detail: true }]
 }
 
-function receipt(item: any): Gesture[] {
+function receipt(item: any, isOperator?: (peer: string) => boolean): Gesture[] {
   const r = item.result
   const s = r?.structuredContent
   const dest = s?.delivered_to
   const peer = name(dest?.personality)
   const runtime = name(dest?.runtime)
   const requested = name(item.arguments?.personality)
+  if ((requested && isOperator?.(requested)) || (peer && isOperator?.(peer)) || (!requested && !peer)) return []
   const failed = item.status === 'failed' || r?.isError === true || s?.ok === false
   const routed = !failed && item.status === 'completed' && s?.ok === true &&
     peer && runtime && (!requested || peer === requested)
@@ -101,12 +122,13 @@ function receipt(item: any): Gesture[] {
   const target = routed ? peer : requested ?? '?'
   const requestedChannel = name(item.arguments?.runtime)
   const channel = routed ? runtime : requestedChannel ? requestedChannel + ' (requested)' : 'channel unknown'
-  return [{ tool: 'IAP → ' + target, label: status ? channel + ' · ' + status : channel, detail: true, receipt: true }]
+  return [{ tool: item.server + '.' + item.tool, label: status ? target + ' · ' + channel + ' · ' + status : target,
+    detail: true, receipt: true }]
 }
 
 // Per live reader. No second scan, no global delivery log or timestamp joins.
 // A completion enriches an existing frame; it must never open another status.
-export function completedActions(path: string) {
+export function completedActions(path: string, nested: () => void, isOperator?: (peer: string) => boolean) {
   const thread = /-([a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})\.jsonl$/.exec(path)?.[1]
   const seen = new Set<string>()
   return (row: any): Gesture[] => {
@@ -117,12 +139,25 @@ export function completedActions(path: string) {
         typeof p.turn_id !== 'string' || !p.turn_id || p.turn_id.length > 160) return []
     const key = p.turn_id + '\0' + i.id
     if (seen.has(key)) return []
-    let out: Gesture[]
-    if (i.type === 'McpToolCall' && i.server === 'iapeer' && i.tool === 'send_to_peer') out = receipt(i)
-    else if (i.id.startsWith('exec-') && i.type === 'CommandExecution') out = command(i)
-    else if (i.id.startsWith('exec-') && i.type === 'FileChange') out = [{ tool: 'Patch', detail: true }]
-    else return []
+    const child = i.id.startsWith('exec-')
+    const send = i.type === 'McpToolCall' && i.server === 'iapeer' && i.tool === 'send_to_peer'
+    if (!child && !send) return []
     seen.add(key)
-    return out
+    // Suppress the wrapper even for hidden sends or maintenance commands.
+    if (child) nested()
+    if (send) return receipt(i, isOperator)
+    if (i.type === 'CommandExecution') return command(i)
+    if (i.type === 'McpToolCall' && nativeId(i.server) && nativeId(i.tool) && i.tool !== 'send_to_peer') {
+      if (i.server === 'cua_repl' && i.tool === 'js') {
+        const action = computerAction(JSON.stringify({ title: i.arguments?.title }))
+        return [{ ...action, detail: true }]
+      }
+      return [{ tool: i.server + '.' + i.tool, detail: true,
+        ...(i.status === 'failed' || i.result?.isError === true ? { label: 'failed' } : {}) }]
+    }
+    if (i.type === 'FileChange' || i.type === 'ImageView')
+      return [{ tool: i.type, detail: true, ...(i.status === 'failed' ? { label: 'failed' } : {}) }]
+    if (i.type === 'Extension' && i.kind === 'web.search') return [{ tool: i.kind, detail: true }]
+    return []
   }
 }

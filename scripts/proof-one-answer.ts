@@ -6,7 +6,7 @@ import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
 if (!process.argv[3]) {
-  for (const mode of ['before', 'after', 'immediate', 'multiple', 'off', 'files', 'long', 'none', 'failed', 'late', 'restart', 'adjacent', 'stalled', 'statusFailure', 'foreign']) {
+  for (const mode of ['before', 'after', 'native', 'immediate', 'multiple', 'off', 'files', 'long', 'none', 'failed', 'late', 'restart', 'adjacent', 'stalled', 'statusFailure', 'foreign']) {
     const root = mkdtempSync(join(tmpdir(), 'tg-status-'))
     try {
       const src = mode === 'before' ? resolve(process.argv[2]) : process.cwd()
@@ -97,16 +97,28 @@ if (!process.argv[3]) {
   const ctx = { ownerUserId: '123', bots: new Map([['mockbot', bot]]), credentials: new Map([['mockbot', { token: 'fake' }]]) }
   const answer = (message: string, attachments: string[] = []) =>
     sendOutboundToTelegram(ctx, { message, attachments, fromPersonality: 'mock', fromRuntime: 'codex' })
-  const start = () => watchPeerTurn(bot, '123', target, undefined, undefined, { owner: 'owner', text: 'Hello' })
+  const start = () => watchPeerTurn(bot, '123', target, (peer: string) => peer === 'owner', undefined, { owner: 'owner', text: 'Hello' })
   if (mode === 'immediate') tokens(999) // previous work, before the watcher
   const job = start()
   append('response_item', { type: 'message', role: 'user', content: [{ type: 'input_text',
     text: '<iap from="owner" runtime="telegram"><msg>Hello\n[iapeer taskId=01234567-0123-4567-89ab-0123456789ab]</msg></iap>' }] })
-  action('FIRST')
+  if (mode === 'native') {
+    append('response_item', { type: 'custom_tool_call', name: 'exec', call_id: 'one', input: 'PRIVATE' })
+    const completed = (item: object) => append('event_msg', { type: 'item_completed', thread_id: thread, turn_id: 't', item })
+    completed({ type: 'CommandExecution', id: 'exec-a', status: 'completed', exit_code: 0,
+      command: ['/bin/zsh', '-lc', 'git status -- PRIVATE'] })
+    for (const personality of ['linus', 'owner']) completed({ type: 'McpToolCall', id: 'exec-' + personality,
+      server: 'iapeer', tool: 'send_to_peer', arguments: { personality, message: 'PRIVATE' }, status: 'completed',
+      result: { structuredContent: { ok: true, delivered_to: { personality, runtime: 'codex' } } } })
+    append('response_item', { type: 'custom_tool_call_output', call_id: 'one', output: 'PRIVATE' })
+  } else action('FIRST')
   if (mode !== 'immediate') tokens(47967)
   await Bun.sleep(90)
   const footer = '\n\nCodex · <1s · 47,967 tokens · 7d 30%'
-  if (!['late', 'statusFailure'].includes(mode)) assert(edits.some(t => t.includes('FIRST')))
+  if (mode === 'native') {
+    assert(edits.some(t => t.includes('Ran git status') && t.includes('iapeer.send_to_peer · linus')))
+    assert(!edits.some(t => /owner|PRIVATE|JavaScript|▸ exec/.test(t)))
+  } else if (!['late', 'statusFailure'].includes(mode)) assert(edits.some(t => t.includes('FIRST')))
   if (mode === 'failed') {
     await assert.rejects(answer('Bad'))
     assert(!deletes.length)

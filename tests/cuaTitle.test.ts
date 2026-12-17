@@ -75,7 +75,7 @@ test('no title means just the truthful tool name; no fallback to other fields', 
   for (const value of [undefined, null, {}, ['Checking account'], '', '\u0000', 'https://example.org',
     'Checking IAP → alice', 'Checking \x60id\x60', 'Checking JS; return data'])
     expect(call(value)).toEqual([{ tool: 'Computer Use' }])
-  expect(call('Checking account', 'other')).toEqual([{ tool: 'JavaScript' }])
+  expect(call('Checking account', 'other')).toEqual([{ tool: 'js' }])
   expect(read({ type: 'event_msg', payload: { type: 'item_completed', thread_id: thread, turn_id: 't',
     item: { id: 'call-1', type: 'McpToolCall', server: 'cua_repl', tool: 'js', arguments: { title: 'Checking account' } },
   } })).toEqual([])
