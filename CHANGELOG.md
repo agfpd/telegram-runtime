@@ -8,6 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Granular history begins at the initial public release (0.16.5); earlier work
 predates the public repository.
 
+## [0.31.13] - 2026-12-17
+
+### Added
+
+- Telegram forwards carry visible original attribution and time. Forwarded commands and aliases are passed as untrusted data, not executed.
+
+### Changed
+
+- Temporary Codex answer footers group available quotas and their resets on one line below context and elapsed time. Reset dates and times use Moscow time.
+
 ## [0.31.12] - 2026-12-17
 
 ### Added
