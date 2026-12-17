@@ -1587,12 +1587,14 @@ const activeWatchers = new Set<string>()
 // The visible status is expendable, never the reply. One generation per
 // owner inbound; outbound callbacks capture that generation before any await.
 let inboundGeneration = 0
+type ChunkReceipt = { id: number; text: string; entities: OutEntity[] }
+type PreparedFooter = { summary: string; attach?: (receipt: ChunkReceipt) => void }
 const temporaryAnswers = new Map<string, {
   generation: number
   started: number
   bot: Bot
   chat: string
-  summary: (runtime: string) => string
+  prepare: (runtime: string) => PreparedFooter | undefined
   landed: () => void
   retire: () => void
 }>()
@@ -2375,7 +2377,9 @@ export function createOpencodeJournalParser(
 // before accepting a sample, even on a fresh-session replay.
 type Inbound = { owner: string; text: string }
 export class CodexRemaining {
+  context: number | null = null
   private matched = false
+  private closed = false
   private sampled = 0
   private windows = new Map<number, { remaining: number; reset: number }>()
 
@@ -2384,8 +2388,12 @@ export class CodexRemaining {
   observe(row: any) {
     const p = row?.payload
     if (!p) return
+    if (this.closed) {
+      if (p.type === 'task_started' || p.role === 'user') this.clear()
+      return
+    }
     if (row.type === 'response_item' && p.role === 'user' && p.type === 'message') {
-      this.clear()
+      if (this.matched) { this.clear(); return }
       if (!Array.isArray(p.content)) return
       for (const part of p.content) {
         if (part?.type !== 'input_text' || typeof part.text !== 'string') continue
@@ -2401,13 +2409,19 @@ export class CodexRemaining {
       return
     }
     if (row.type !== 'event_msg') return
-    if (p.type === 'task_started' || p.type === 'task_complete' || p.type === 'turn_aborted') this.clear()
+    // Keep the last matched sample through completion (the same read can
+    // contain both rows), but never accept data from the following task.
+    if (this.matched && p.type === 'task_complete') { this.closed = true; return }
+    if (this.matched && (p.type === 'task_started' || p.type === 'turn_aborted')) this.clear()
     if (!this.matched || p.type !== 'token_count') return
-    // Replace, never merge. Missing data must not resurrect a previous plan.
-    this.windows.clear()
+    // Context-only records need not repeat the independent rate-limit field.
+    if ('rate_limits' in p) this.windows.clear()
     const limits = p.rate_limits
     const at = typeof row.timestamp === 'string' ? Date.parse(row.timestamp) : NaN
-    if (limits?.limit_id !== 'codex' || !Number.isFinite(at) || at < this.sampled || at > Date.now()) return
+    if (!Number.isFinite(at) || at < this.sampled || at > Date.now()) return
+    const tokens = codexContextTokens(row)
+    if (tokens && Number.isSafeInteger(tokens)) this.context = tokens
+    if (limits?.limit_id !== 'codex') return
     this.sampled = at
     const seen = new Set<number>()
     for (const w of [limits.primary, limits.secondary]) {
@@ -2425,6 +2439,8 @@ export class CodexRemaining {
 
   private clear() {
     this.matched = false
+    this.closed = true
+    this.context = null
     this.windows.clear()
   }
 
@@ -2785,8 +2801,11 @@ async function watchPeerTurn(
     statusMessageId = null
     if (id !== null) void journal.remove(id)
   }
+  const pending = new Set<() => void>()
+  const refreshFooters = () => { for (const refresh of pending) refresh() }
   const retire = () => {
     if (done) return
+    pending.clear()
     done = true
     temporaryAnswers.delete(target.personality)
     activeWatchers.delete(target.personality)
@@ -2798,14 +2817,60 @@ async function watchPeerTurn(
       answered = true
       discardStatus()
     },
-    summary(runtime) {
-      if (runtime !== rt || maintenance || process.env.TELEGRAM_DRAFT_FOOTER === '0') return ''
-      // Last observed context, not total usage. No transcript read or API
-      // wait here, no edit to a delivered answer when more work follows.
+    prepare(runtime) {
+      if (runtime !== rt || maintenance || process.env.TELEGRAM_DRAFT_FOOTER === '0') return
       const now = Date.now()
-      const base = renderActivity('', [], false, now - started, reader?.contextTokens(), runtime)
-      const limits = reader?.remaining?.render(now)
-      return limits ? base + ' · ' + limits : base
+      const elapsed = now - started
+      const source = reader?.remaining
+      let tokens = source ? source.context : reader?.contextTokens() ?? null
+      let limits = source?.render(now) || ''
+      const format = () => [renderActivity('', [], false, elapsed, tokens, runtime), limits].filter(Boolean).join(' · ')
+      const summary = format()
+      if (runtime !== 'codex' || !inbound || (tokens && limits)) return { summary }
+
+      // The receipt and token_count can arrive in either order. Keep the
+      // send-time elapsed value and fill only missing fields, never totals
+      // from subsequent work. The accepted chunk may be a plain fallback.
+      const generation = inboundGeneration
+      const attach = (receipt: ChunkReceipt) => {
+        const { id, text, entities } = receipt
+        const suffix = '\n\n' + summary
+        if ((done && generation !== inboundGeneration) || !Number.isSafeInteger(id) || id <= 0 || !text.endsWith(suffix)) return
+        const body = text.slice(0, -suffix.length)
+        let busy = false
+        const refresh = () => {
+          if ((done && generation !== inboundGeneration) || busy || maintenance || reader?.silent() || rt !== runtime) return
+          const current = reader?.remaining
+          if (!current || (source && source !== current && source.context !== null)) return
+          const nextTokens = tokens ?? current.context
+          const nextLimits = limits || current.render(Date.now())
+          if (tokens === nextTokens && limits === nextLimits) return
+          tokens = nextTokens
+          limits = nextLimits
+          const updated = body + '\n\n' + format()
+          if (updated.length > MAX_TELEGRAM_TEXT) {
+            pending.delete(refresh)
+            return
+          }
+          busy = true
+          if (tokens && limits) pending.delete(refresh)
+          // No outbound queue, resend, new message or plaintext retry on error.
+          void (async () => {
+            try {
+              await bot.api.editMessageText(chatId, id, updated, { entities: entities as never },
+                AbortSignal.timeout(OUTBOUND_SEND_TIMEOUT_MS))
+            } catch {
+              pending.delete(refresh)
+              logActivity('temporary.footer.error')
+            } finally {
+              busy = false
+            }
+          })()
+        }
+        if (!done) pending.add(refresh)
+        refresh()
+      }
+      return { summary, attach }
     },
   })
   const flush = async (active: boolean): Promise<void> => {
@@ -2948,6 +3013,7 @@ async function watchPeerTurn(
             append(fresh)
           }
           maintenance = !!(reader?.silent() || fenced)
+          refreshFooters()
           if (!fresh.length && maintenance) {
             // Finish the real segment once; maintenance never creates a splash.
             if (statusMessageId !== null || (draft && statusStartedAt)) await finalizeAndReset()
@@ -2987,6 +3053,7 @@ async function watchPeerTurn(
           })
           rt = verified
           // Never keep tailing the wrong runtime while its replacement is absent.
+          pending.clear()
           reader = null
         }
       }
@@ -3032,6 +3099,10 @@ async function watchPeerTurn(
       }
     }
   } finally {
+    if (temporary && !done && rt === 'codex') {
+      reader?.poll()
+      refreshFooters()
+    }
     if (temporary) retire()
     done = true
     if (draft) draftAnswers.delete(target.personality)
@@ -4560,7 +4631,7 @@ export async function sendChunkResilient(
   chatId: string,
   input: string | Formatted,
   meta: { chunk: number; of: number } = { chunk: 1, of: 1 },
-): Promise<void> {
+): Promise<ChunkReceipt> {
   let text = typeof input === 'string' ? input : input.text
   // Entities are computed client-side (outboundFormat); a plain string carries none.
   let entities: OutEntity[] = typeof input === 'string' ? [] : input.entities
@@ -4607,7 +4678,7 @@ export async function sendChunkResilient(
         attempt,
         ms: Date.now() - startedAt,
       })
-      return
+      return { id: sent.message_id, text, entities }
     } catch (err) {
       if (err instanceof OutboundTextMismatchError) throw err
       lastErr = err
@@ -4706,17 +4777,22 @@ async function sendOutboundToTelegram(ctx: RuntimeContext, envelope: IapEnvelope
   const pilot = draftAnswers.get(envelope.fromPersonality)
   const segment = pilot && pilot.bot.token === bot.token && pilot.chat === ctx.ownerUserId
     ? pilot.begin(envelope.fromRuntime) : undefined
+  let footer: PreparedFooter | undefined
   try {
     if (temporary && chunks.length) {
       try {
-        appendActivityFooter(chunks, temporary.summary(envelope.fromRuntime), MAX_TELEGRAM_TEXT)
+        footer = temporary.prepare(envelope.fromRuntime)
+        const before = chunks.at(-1)!.text
+        if (footer) appendActivityFooter(chunks, footer.summary, MAX_TELEGRAM_TEXT)
+        if (chunks.at(-1)!.text === before) footer = undefined
       } catch { logActivity('temporary.footer.error') }
     }
     if (segment?.summary && !envelope.attachments.length)
       appendActivityFooter(chunks, segment.summary, MAX_TELEGRAM_TEXT)
     for (let i = 0; i < chunks.length; i++) {
-      await sendChunkResilient(bot, ctx.ownerUserId, chunks[i], { chunk: i + 1, of: chunks.length })
+      const receipt = await sendChunkResilient(bot, ctx.ownerUserId, chunks[i], { chunk: i + 1, of: chunks.length })
       if (i === 0) temporary?.landed()
+      if (i === chunks.length - 1) footer?.attach?.(receipt)
     }
     for (const filePath of envelope.attachments) {
       await sendFileViaRawApi({ credential, chatId: ctx.ownerUserId, filePath })

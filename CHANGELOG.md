@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Granular history begins at the initial public release (0.16.5); earlier work
 predates the public repository.
 
+## [0.31.11] - 2026-12-17
+
+### Fixed
+
+- Late Codex metrics can fill missing fields in the same temporary-pilot reply without delaying or resending the answer. Elapsed time and formatting are preserved.
+
 ## [0.31.10] - 2026-12-17
 
 ### Changed

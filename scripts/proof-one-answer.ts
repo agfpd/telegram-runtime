@@ -74,7 +74,9 @@ if (!process.argv[3]) {
     },
     async editMessageText(chat: string, id: number, text: string) {
       edits.push(text)
-      if (!statuses.has(id)) violations.push('foreign edit')
+      if (mode === 'late' && id === 2 && text === 'Answer' + footer && history.get(id) === replies[0])
+        replies[0] = text
+      else if (!statuses.has(id)) violations.push('foreign edit')
       history.set(id, text)
     },
     async deleteMessage(chat: string, id: number) {
@@ -133,6 +135,8 @@ if (!process.argv[3]) {
     const old = answer('First')
     await Bun.sleep(10)
     const next = start()
+    append('response_item', { type: 'message', role: 'user', content: [{ type: 'input_text',
+      text: '<iap from="owner" runtime="telegram"><msg>Hello</msg></iap>' }] })
     action('NEW')
     tokens(123)
     release()
@@ -141,12 +145,13 @@ if (!process.argv[3]) {
     assert.deepEqual(deletes, [1])
     assert(history.get(3)?.includes('NEW') && !history.get(3)?.includes('FIRST'))
     await answer('Second')
-    assert.deepEqual(replies, ['First' + footer, 'Second\n\nCodex · <1s · 123 tokens'])
+    assert.deepEqual(replies, ['First' + footer, 'Second\n\nCodex · <1s · 123 tokens · 7d 30%'])
     await next
   } else if (mode !== 'none') {
     await answer('**Answer**')
     if (mode === 'late') release()
     await Bun.sleep(45)
+    if (mode === 'immediate') append('event_msg', { type: 'task_complete' })
     action('SECOND')
     tokens(50001)
     await Bun.sleep(80)
