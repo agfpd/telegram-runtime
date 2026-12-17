@@ -1595,7 +1595,7 @@ const temporaryAnswers = new Map<string, {
   started: number
   bot: Bot
   chat: string
-  prepare: (runtime: string) => PreparedFooter | undefined
+  prepare: (runtime: string, budget: number) => PreparedFooter | undefined
   landed: () => void
   retire: () => void
 }>()
@@ -2396,6 +2396,18 @@ export function createOpencodeJournalParser(
   }
 }
 
+// Compare calendar dates in Moscow, not the host's timezone or a rolling
+// 24-hour window. h23 keeps midnight at 00:00.
+const moscowClock = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'Europe/Moscow', hourCycle: 'h23',
+  year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
+})
+
+function moscowParts(ms: number) {
+  const parts = Object.fromEntries(moscowClock.formatToParts(ms).map(p => [p.type, p.value]))
+  return { date: parts.day + '.' + parts.month, year: parts.year, time: parts.hour + ':' + parts.minute }
+}
+
 // One instance per temporary-answer reader. A cwd match alone can select
 // another CLI or a subagent. Require this inbound in the native user stream
 // before accepting a sample, even on a fresh-session replay.
@@ -2470,10 +2482,16 @@ export class CodexRemaining {
 
   render(now: number) {
     if (now < this.sampled || now - this.sampled >= 60_000) return ''
+    if (!this.windows.size) return ''
+    const today = moscowParts(now)
     const parts = []
     for (const minutes of [300, 10080]) {
       const w = this.windows.get(minutes)
-      if (w && w.reset > now) parts.push((minutes === 300 ? '5h ' : '7d ') + w.remaining + '%')
+      if (!w || w.reset <= now) continue
+      const reset = moscowParts(w.reset)
+      const sameDay = today.year === reset.year && today.date === reset.date
+      const when = sameDay ? reset.time : reset.date + ' ' + reset.time
+      parts.push((minutes === 300 ? '5h ' : '7d ') + w.remaining + '% ↻ ' + when)
     }
     return parts.join(' · ')
   }
@@ -2841,15 +2859,20 @@ async function watchPeerTurn(
       answered = true
       discardStatus()
     },
-    prepare(runtime) {
+    prepare(runtime, budget) {
       if (runtime !== rt || maintenance || process.env.TELEGRAM_DRAFT_FOOTER === '0') return
       const now = Date.now()
       const elapsed = now - started
       const source = reader?.remaining
       let tokens = source ? source.context : reader?.contextTokens() ?? null
       let limits = source?.render(now) || ''
-      const format = () => [renderActivity('', [], false, elapsed, tokens, runtime), limits].filter(Boolean).join(' · ')
-      const summary = format()
+      // Do not let a longer reset line crowd out the original summary.
+      // Keep the entire second line or none; never split a window.
+      const format = (space: number) => {
+        const base = renderActivity('', [], false, elapsed, tokens, runtime)
+        return limits && base.length + 1 + limits.length <= space ? base + '\n' + limits : base
+      }
+      const summary = format(budget)
       if (runtime !== 'codex' || !inbound || (tokens && limits)) return { summary }
 
       // The receipt and token_count can arrive in either order. Keep the
@@ -2861,23 +2884,26 @@ async function watchPeerTurn(
         const suffix = '\n\n' + summary
         if ((done && generation !== inboundGeneration) || !Number.isSafeInteger(id) || id <= 0 || !text.endsWith(suffix)) return
         const body = text.slice(0, -suffix.length)
+        let visible = text
         let busy = false
         const refresh = () => {
           if ((done && generation !== inboundGeneration) || busy || maintenance || reader?.silent() || rt !== runtime) return
           const current = reader?.remaining
           if (!current || (source && source !== current && source.context !== null)) return
           const nextTokens = tokens ?? current.context
-          const nextLimits = limits || current.render(Date.now())
+          const nextLimits = limits && tokens === nextTokens ? limits : current.render(Date.now())
           if (tokens === nextTokens && limits === nextLimits) return
           tokens = nextTokens
           limits = nextLimits
-          const updated = body + '\n\n' + format()
+          const updated = body + '\n\n' + format(MAX_TELEGRAM_TEXT - body.length - 2)
           if (updated.length > MAX_TELEGRAM_TEXT) {
             pending.delete(refresh)
             return
           }
-          busy = true
           if (tokens && limits) pending.delete(refresh)
+          if (updated === visible) return
+          visible = updated
+          busy = true
           // No outbound queue, resend, new message or plaintext retry on error.
           void (async () => {
             try {
@@ -4808,8 +4834,9 @@ async function sendOutboundToTelegram(ctx: RuntimeContext, envelope: IapEnvelope
   try {
     if (temporary && chunks.length) {
       try {
-        footer = temporary.prepare(envelope.fromRuntime)
-        const before = chunks.at(-1)!.text
+        const last = chunks.at(-1)!
+        const before = last.text
+        footer = temporary.prepare(envelope.fromRuntime, MAX_TELEGRAM_TEXT - plainFallback(last).length - 2)
         if (footer) appendActivityFooter(chunks, footer.summary, MAX_TELEGRAM_TEXT)
         if (chunks.at(-1)!.text === before) footer = undefined
       } catch { logActivity('temporary.footer.error') }

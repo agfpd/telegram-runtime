@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test'
 import { CodexRemaining } from '../src/cli.ts'
 
-const now = Math.floor(Date.now() / 1000) * 1000
+const now = Date.parse('2025-12-17T11:28:00Z')
 const window = (window_minutes: number, used_percent: number) =>
   ({ window_minutes, used_percent, resets_at: now / 1000 + 120 })
 const week = window(10080, 20)
@@ -21,13 +21,13 @@ function reader(text = 'hello', owner = 'owner') {
 test('duration, not slot; only present windows, in short-first order', () => {
   const r = reader()
   r.observe(sample(week, short))
-  expect(r.render(now)).toBe('5h 10% · 7d 80%')
+  expect(r.render(now)).toBe('5h 10% ↻ 14:30 · 7d 80% ↻ 14:30')
   r.observe(sample(week))
-  expect(r.render(now)).toBe('7d 80%')
+  expect(r.render(now)).toBe('7d 80% ↻ 14:30')
   r.observe(sample(window(300, 100), window(10080, 0)))
-  expect(r.render(now)).toBe('5h 0% · 7d 100%')
+  expect(r.render(now)).toBe('5h 0% ↻ 14:30 · 7d 100% ↻ 14:30')
   r.observe(sample(window(60, 55), window(300, 1.1)))
-  expect(r.render(now)).toBe('5h 98.9%')
+  expect(r.render(now)).toBe('5h 98.9% ↻ 14:30')
 })
 
 test('no cross-inbound, cross-bucket or cross-turn fallback', () => {
@@ -52,6 +52,24 @@ test('no cross-inbound, cross-bucket or cross-turn fallback', () => {
 test('check sample lifetime and individual resets at render, not just ingestion', () => {
   const r = reader()
   r.observe(sample(week, { ...short, resets_at: now / 1000 + 1 }))
-  expect(r.render(now + 1000)).toBe('7d 80%')
+  expect(r.render(now + 1000)).toBe('7d 80% ↻ 14:30')
   expect(r.render(now + 60000)).toBe('')
+})
+
+test('Moscow midnight across year boundary, not process-local day or 24 hours', () => {
+  const r = reader()
+  const t = Date.parse('2025-12-31T20:59:45Z')
+  r.observe(sample({ ...week, resets_at: t / 1000 + 15 }, { ...short, resets_at: t / 1000 + 10 }, 'codex', t))
+  expect(r.render(t)).toBe('5h 10% ↻ 23:59 · 7d 80% ↻ 01.01 00:00')
+  expect(r.render(t + 15000)).toBe('')
+  r.observe(sample({ ...week, resets_at: t / 1000 + 75 }, null, 'codex', t))
+  expect(r.render(t + 16000)).toBe('7d 80% ↻ 00:01')
+})
+
+test('UTC midnight within a Moscow day, independently timed reverse slots', () => {
+  const t = Date.parse('2025-12-17T23:59:00Z')
+  const r = reader()
+  r.observe(sample({ ...week, used_percent: 71, resets_at: Date.parse('2025-12-22T06:10:00Z') / 1000 },
+    { ...short, used_percent: 40, resets_at: t / 1000 + 120 }, 'codex', t))
+  expect(r.render(t)).toBe('5h 60% ↻ 03:01 · 7d 29% ↻ 22.12 09:10')
 })

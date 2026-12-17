@@ -36,9 +36,12 @@ if (!process.argv[3]) {
     JSON.stringify({ timestamp: new Date().toISOString(), type, payload }) + '\n')
   append('session_meta', { cwd: root, id: thread, source: 'cli', model_provider: 'openai' })
   const action = (name: string) => append('response_item', { type: 'function_call', name, call_id: name })
+  const reset = (Math.floor(Date.now() / 86400000) + 2) * 86400 + 6 * 3600 + 600
+  const day = new Date(reset * 1000).toISOString()
+  const weekly = '\n7d 30% ↻ ' + day.slice(8, 10) + '.' + day.slice(5, 7) + ' 09:10'
   const tokens = (input_tokens: number) => append('event_msg', { type: 'token_count',
     rate_limits: { limit_id: 'codex', primary: { window_minutes: 10080, used_percent: 70,
-      resets_at: Math.floor(Date.now() / 1000) + 3600 }, secondary: null },
+      resets_at: reset }, secondary: null },
     info: { last_token_usage: { input_tokens }, total_token_usage: { input_tokens: 999999 } } })
   const history = new Map<number, string>()
   const statuses = new Set<number>()
@@ -114,7 +117,7 @@ if (!process.argv[3]) {
   } else action('FIRST')
   if (mode !== 'immediate') tokens(47967)
   await Bun.sleep(90)
-  const footer = '\n\nCodex · <1s · 47,967 tokens · 7d 30%'
+  const footer = '\n\nCodex · <1s · 47,967 tokens' + weekly
   if (mode === 'native') {
     assert(edits.some(t => t.includes('Ran git status') && t.includes('iapeer.send_to_peer · linus')))
     assert(!edits.some(t => /owner|PRIVATE|JavaScript|▸ exec/.test(t)))
@@ -142,7 +145,10 @@ if (!process.argv[3]) {
   } else if (mode === 'long') {
     await answer('x'.repeat(4200))
     await answer('y'.repeat(4096))
-    assert.deepEqual(replies, ['x'.repeat(4096), 'x'.repeat(104) + footer, 'y'.repeat(4096)])
+    const base = footer.slice(0, -weekly.length)
+    const tight = 'z'.repeat(4096 - base.length)
+    await answer(tight)
+    assert.deepEqual(replies, ['x'.repeat(4096), 'x'.repeat(104) + footer, 'y'.repeat(4096), tight + base])
   } else if (mode === 'adjacent') {
     const old = answer('First')
     await Bun.sleep(10)
@@ -157,7 +163,7 @@ if (!process.argv[3]) {
     assert.deepEqual(deletes, [1])
     assert(history.get(3)?.includes('NEW') && !history.get(3)?.includes('FIRST'))
     await answer('Second')
-    assert.deepEqual(replies, ['First' + footer, 'Second\n\nCodex · <1s · 123 tokens · 7d 30%'])
+    assert.deepEqual(replies, ['First' + footer, 'Second\n\nCodex · <1s · 123 tokens' + weekly])
     await next
   } else if (mode !== 'none') {
     await answer('**Answer**')
@@ -170,7 +176,7 @@ if (!process.argv[3]) {
     if (mode === 'multiple' || mode === 'off') {
       await answer('Next')
       assert.deepEqual(replies, mode === 'off' ? ['Answer', 'Next'] :
-        ['Answer' + footer, 'Next\n\nCodex · <1s · 50,001 tokens · 7d 30%'])
+        ['Answer' + footer, 'Next\n\nCodex · <1s · 50,001 tokens' + weekly])
     }
     if (mode === 'stalled') release()
   }
