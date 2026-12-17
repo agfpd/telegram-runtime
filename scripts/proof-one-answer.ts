@@ -1,4 +1,4 @@
-// bun scripts/proof-one-answer.ts /path/to/v0.31.8 — real watchers and
+// bun scripts/proof-one-answer.ts /path/to/v0.31.13 — real watchers and
 // outbound formatter, isolated transcripts, fake Bot API, no network.
 import assert from 'node:assert/strict'
 import { appendFileSync, cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
@@ -6,7 +6,7 @@ import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
 if (!process.argv[3]) {
-  for (const mode of ['before', 'after', 'native', 'immediate', 'multiple', 'off', 'files', 'long', 'none', 'failed', 'late', 'restart', 'adjacent', 'stalled', 'statusFailure', 'foreign']) {
+  for (const mode of process.env.SHORT_REPLAY ? ['before', 'after'] : ['before', 'after', 'native', 'immediate', 'multiple', 'off', 'files', 'long', 'none', 'failed', 'late', 'restart', 'adjacent', 'stalled', 'statusFailure', 'foreign']) {
     const root = mkdtempSync(join(tmpdir(), 'tg-status-'))
     try {
       const src = mode === 'before' ? resolve(process.argv[2]) : process.cwd()
@@ -16,7 +16,8 @@ if (!process.argv[3]) {
       const child = Bun.spawnSync([process.execPath, import.meta.path, root, mode], {
         env: { HOME: root, IAPEER_ROOT: root, TELEGRAM_TYPING: '0', TELEGRAM_ACTIVITY_POLL_MS: '10',
           TELEGRAM_ACTIVITY_EDIT_MS: '5', TELEGRAM_TYPING_MIN_MS: '440', TELEGRAM_TYPING_POLL_MS: '50',
-          TELEGRAM_TEMPORARY_PEER: mode === 'before' ? '' : 'mock', TELEGRAM_DRAFT_FOOTER: mode === 'off' ? '0' : '1' },
+          TELEGRAM_TEMPORARY_PEER: process.env.TELEGRAM_TEMPORARY_PEER ?? 'other',
+          REPLAY_PEER: process.env.REPLAY_PEER ?? 'mock', TELEGRAM_DRAFT_FOOTER: mode === 'off' ? '0' : '1' },
         stdout: 'inherit', stderr: 'pipe',
       })
       if (child.exitCode !== 0) throw Error(child.stderr.toString())
@@ -30,7 +31,8 @@ if (!process.argv[3]) {
   const dir = join(root, '.codex/sessions')
   mkdirSync(dir, { recursive: true })
   const path = join(dir, 'rollout-x-' + thread + '.jsonl')
-  const target = { cwd: root, personality: 'mock', runtime: 'codex', interfaces: { telegram: { bot_username: 'mockbot' } } }
+  const personality = process.env.REPLAY_PEER!
+  const target = { cwd: root, personality, runtime: 'codex', interfaces: { telegram: { bot_username: 'mockbot' } } }
   writeFileSync(join(root, 'peers-profiles.json'), JSON.stringify({ version: 1, peers: [target] }))
   const append = (type: string, payload: any) => appendFileSync(path,
     JSON.stringify({ timestamp: new Date().toISOString(), type, payload }) + '\n')
@@ -99,7 +101,7 @@ if (!process.argv[3]) {
   }) as any
   const ctx = { ownerUserId: '123', bots: new Map([['mockbot', bot]]), credentials: new Map([['mockbot', { token: 'fake' }]]) }
   const answer = (message: string, attachments: string[] = []) =>
-    sendOutboundToTelegram(ctx, { message, attachments, fromPersonality: 'mock', fromRuntime: 'codex' })
+    sendOutboundToTelegram(ctx, { message, attachments, fromPersonality: personality, fromRuntime: 'codex' })
   const start = () => watchPeerTurn(bot, '123', target, (peer: string) => peer === 'owner', undefined, { owner: 'owner', text: 'Hello' })
   if (mode === 'immediate') tokens(999) // previous work, before the watcher
   const job = start()
@@ -127,7 +129,7 @@ if (!process.argv[3]) {
     assert(!deletes.length)
   }
   if (mode === 'foreign') {
-    const stale = { message: 'Old', fromPersonality: 'mock', fromRuntime: 'codex', attachments: [] }
+    const stale = { message: 'Old', fromPersonality: personality, fromRuntime: 'codex', attachments: [] }
     await sendOutboundToTelegram(ctx, stale, 0)
     await sendOutboundToTelegram(ctx, { ...stale, sentAt: '2000-01-01T00:00:00Z' })
     ctx.ownerUserId = '124'
@@ -214,5 +216,5 @@ if (!process.argv[3]) {
     assert.equal(statuses.size, mode === 'adjacent' ? 2 : mode === 'statusFailure' ? 0 : 1)
     assert(!edits.some(t => t.includes('SECOND')))
   }
-  console.log(mode, { history: [...history.values()].map(t => t.length > 160 ? t.length : t), deletes, files })
+  console.log(personality, mode, { drafts, history: [...history.values()].map(t => t.length > 160 ? t.length : t), deletes, files })
 }

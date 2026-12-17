@@ -1,5 +1,5 @@
 import { test, expect } from 'bun:test'
-import { activityDraft, appendActivityFooter } from '../src/activityDraft.ts'
+import { appendActivityFooter } from '../src/activityFooter.ts'
 import { chunkFormatted, formatOutbound } from '../src/outboundFormat.ts'
 
 test('footer never changes chunk count or styled spans, fits the plain fallback too', () => {
@@ -16,21 +16,4 @@ test('footer never changes chunk count or styled spans, fits the plain fallback 
     appendActivityFooter(full, 'Codex · 33s', 4096)
     expect(full).toEqual(before)
   }
-})
-
-test('draft refresh precedes expiry, pause cancels pending draft without waiting', async () => {
-  const signals: AbortSignal[] = []
-  const draft = activityDraft({ api: {
-    async sendMessageDraft(...args: any[]) { signals.push(args[4]); return true },
-  } } as any, '123', () => {})
-  draft.show('Working', 1000)
-  await Promise.resolve()
-  expect(draft.ready(20999, false)).toBe(false)
-  expect(draft.ready(21000, false)).toBe(true)
-  draft.show('Working', 21000)
-  const resume = draft.pause()
-  expect(signals[1].aborted).toBe(true)
-  expect(draft.ready(22000, true)).toBe(false)
-  resume()
-  expect(draft.ready(22000, true)).toBe(true)
 })
