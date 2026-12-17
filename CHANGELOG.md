@@ -8,6 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Granular history begins at the initial public release (0.16.5); earlier work
 predates the public repository.
 
+## [0.31.12] - 2026-12-17
+
+### Added
+
+- Telegram replies include a bounded, untrusted quote or original message with same-chat attribution, separate from the new input.
+
+### Changed
+
+- Codex activity shows native action names and safe literal command names rather than duplicate JavaScript wrappers. Operator replies stay out of the action list.
+
 ## [0.31.11] - 2026-12-17
 
 ### Fixed
