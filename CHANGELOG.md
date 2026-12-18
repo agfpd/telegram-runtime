@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Granular history begins at the initial public release (0.16.5); earlier work
 predates the public repository.
 
+## [0.31.15] - 2026-12-18
+
+- Protect owner messages and attachments across core maintenance and bridge restarts with opt-in submission v1. See configuration for activation, status checks and rollback limits.
+
 ## [0.31.14] - 2026-12-17
 
 - All private chats with Activity enabled now use a silent temporary status and inline reply metrics. Legacy peer selectors no longer affect delivery. No drafts.

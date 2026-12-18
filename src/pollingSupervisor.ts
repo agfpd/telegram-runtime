@@ -519,7 +519,7 @@ export type CursorBot = {
 }
 
 export type PollingCursor = {
-  /** Highest update_id a generation of this bot has started handling (0 = none). */
+  /** Highest update_id started (durable mode: completed) by this bot; 0 = none. */
   readonly lastTried: number
   /** Install on a fresh generation BEFORE any other middleware. */
   install(bot: CursorBot): void
@@ -537,20 +537,38 @@ export type PollingCursor = {
  * grammY records it) and raises every outgoing getUpdates offset to at least
  * lastTried + 1. Same at-most-once semantics as a single long-lived Bot.
  */
-export function createPollingCursor(): PollingCursor {
+export function createPollingCursor(durable: () => boolean = () => false): PollingCursor {
+  // grammY advances its cursor BEFORE middleware and stop() sends a final
+  // getUpdates even during an await. Fence this and replacement generations.
+  const inFlight = new Set<{ id: number }>()
   let lastTried = 0
   return {
     get lastTried() { return lastTried },
     install(bot) {
       bot.api.config.use((prev, method, payload, signal) => {
-        if (method === 'getUpdates' && lastTried > 0) {
+        if (method === 'getUpdates' && (lastTried > 0 || inFlight.size)) {
           const offset = typeof payload?.offset === 'number' ? payload.offset : 0
-          if (offset <= lastTried) payload = { ...payload, offset: lastTried + 1 }
+          let safe = Math.max(offset, lastTried + 1)
+          for (const pending of inFlight) safe = Math.min(safe, pending.id)
+          if (safe !== offset) payload = { ...payload, offset: safe }
         }
         return prev(method, payload, signal)
       })
       bot.use((ctx, next) => {
         const id = ctx.update?.update_id
+        if (durable() && Number.isSafeInteger(id)) {
+          const pending = { id }
+          inFlight.add(pending)
+          return next().then(() => {
+            lastTried = Math.max(id, lastTried)
+            inFlight.delete(pending)
+          }, err => {
+            // Owner payload failures retry inside the handler. Unrelated
+            // middleware (e.g. a callback) keeps its existing error policy.
+            inFlight.delete(pending)
+            throw err
+          })
+        }
         if (Number.isSafeInteger(id) && id > lastTried) lastTried = id
         return next()
       })

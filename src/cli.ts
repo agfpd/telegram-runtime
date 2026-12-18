@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { Submissions, submissionCommand } from './submission.ts'
 import { appendActivityFooter } from './activityFooter.ts'
 import { telegramForward, withTelegramReply } from './telegramReply.ts'
 import { activityFinal } from './activityFinal.ts'
@@ -240,6 +241,7 @@ type IapEnvelope = {
 }
 
 type RuntimeContext = {
+  submissions?: Submissions
   ingress?: AssessmentIngress
   cwd: string
   owner: PeerProfile
@@ -952,7 +954,7 @@ async function downloadTelegramFile(args: {
   const file = await args.bot.api.getFile(args.fileId)
   if (!file.file_path) throw new TelegramRuntimeError('Telegram returned no file_path')
   const url = `https://api.telegram.org/file/bot${args.token}/${file.file_path}`
-  const response = await runtimeFetch(url)
+  const response = await runtimeFetch(url, { signal: AbortSignal.timeout(90000) })
   if (!response.ok) {
     throw new TelegramRuntimeError(`Telegram file download failed: HTTP ${response.status}`)
   }
@@ -964,7 +966,11 @@ async function downloadTelegramFile(args: {
     dir,
     `${Date.now()}-${safeFilePart(args.uniqueId ?? file.file_unique_id ?? args.fileId)}.${ext}`,
   )
-  writeFileSync(path, Buffer.from(await response.arrayBuffer()), { mode: 0o600 })
+  const bytes = Buffer.from(await response.arrayBuffer())
+  if (file.file_size !== undefined && bytes.length !== file.file_size) {
+    throw new TelegramRuntimeError('Telegram attachment length mismatch')
+  }
+  writeFileSync(path, bytes, { mode: 0o600 })
   return path
 }
 
@@ -3667,7 +3673,7 @@ export async function transcribeVoice(filePath: string): Promise<string | null> 
   return null
 }
 
-async function handleInboundMessage(args: {
+type InboundArgs = {
   ctx: RuntimeContext
   botKey: string
   bot: Bot
@@ -3679,11 +3685,37 @@ async function handleInboundMessage(args: {
     fileId: string
     uniqueId?: string
   }
-}): Promise<void> {
-  const fromId = String(args.telegramCtx.from?.id ?? '')
-  if (fromId !== args.ctx.ownerUserId) return
+}
 
-  const directory = readPeerDirectory()
+async function handleInboundMessage(args: InboundArgs): Promise<void> {
+  if (String(args.telegramCtx.from?.id ?? '') !== args.ctx.ownerUserId) return
+  const queue = args.ctx.submissions
+  if (!queue) return prepareInbound(args)
+  const { me, message, update } = args.telegramCtx
+  const source = [me.id, message.chat.id, message.message_id].join(':')
+  // Returning releases the Telegram offset. Never return on a failed
+  // download, unavailable registry, or local write failure. Do not retry
+  // non-idempotent control commands or the emergency legacy send.
+  let retryable = true
+  for (let n = 0; ; n++) {
+    try {
+      if (queue.seen(source)) return
+      await prepareInbound(args, { source, updateId: update.update_id, once: () => { retryable = false } })
+      return
+    } catch (err) {
+      if (!retryable) throw err
+      logInbound('submission.prepare-blocked', { bot: args.botKey, updateId: update.update_id, attempt: n + 1 })
+      if (n === 3) void args.bot.api.sendMessage(args.ctx.ownerUserId,
+        'Не удаётся сохранить входящее сообщение. Приём на этом боте приостановлен, повторяю автоматически.').catch(() => {})
+      await Bun.sleep(Math.min(30000, 1000 * 2 ** Math.min(n, 5)))
+    }
+  }
+}
+
+async function prepareInbound(args: InboundArgs, durable?: {
+  source: string; updateId: number; once: () => void
+}): Promise<void> {
+  const directory = readPeerDirectory(!!durable)
   const target = directory.byTelegramBot.get(args.botKey)
   if (!target) {
     await args.bot.api.sendMessage(
@@ -3706,6 +3738,7 @@ async function handleInboundMessage(args: {
   if (origin == null && !args.attachment) {
     const activityCmd = parseActivityCommand(args.text)
     if (activityCmd) {
+      durable?.once()
       await handleActivityCommand(args.bot, args.ctx.ownerUserId, target, activityCmd)
       return
     }
@@ -3714,6 +3747,7 @@ async function handleInboundMessage(args: {
     // live turn instead of being delivered as text. Multi-word stop phrases fail
     // isStopCommand and fall through to the normal delivery path below.
     if (isStopCommand(args.text)) {
+      durable?.once()
       await handleStopCommand(args.bot, args.ctx.ownerUserId, target)
       return
     }
@@ -3723,6 +3757,7 @@ async function handleInboundMessage(args: {
     // `/alias_*` prompt shortcuts are untouched (they expand below).
     const lifecycleCmd = parseLifecycleCommand(args.text)
     if (lifecycleCmd) {
+      durable?.once()
       await handleLifecycleCommand(args.bot, args.ctx.ownerUserId, target, lifecycleCmd)
       return
     }
@@ -3738,6 +3773,7 @@ async function handleInboundMessage(args: {
       ? parseRuntimeSwitchCommand(args.text, ['runtime', ...declaredRts, ...agentRts])
       : null
     if (switchRuntime) {
+      durable?.once()
       await handleRuntimeSwitchCommand(args.bot, args.ctx.ownerUserId, target, switchRuntime, discovery)
       return
     }
@@ -3787,6 +3823,18 @@ async function handleInboundMessage(args: {
     }
   }
   deliveredText = withTelegramReply(message, deliveredText)
+
+  if (durable && args.ctx.submissions) {
+    const saved = args.ctx.submissions.save({
+      source: durable.source, updateId: durable.updateId, bot: args.botKey, target: target.personality,
+      message: deliveredText || '(message)', attachment: attachments[0],
+    })
+    durable.once()
+    if (!saved || !args.ctx.submissions.frozen) {
+      if (saved) void syncBotCommands(args.ctx, args.botKey, args.bot)
+      return
+    }
+  }
 
   // Piggyback a slash-menu re-sync on owner interaction: the profile was just read, so
   // an alias/runtime edit reflects in the menu immediately (not only on the periodic
@@ -4379,7 +4427,7 @@ function makePollingGeneration(
   generation: number,
 ): PollingGeneration<Bot> {
   let cursor = pollingCursors.get(botKey)
-  if (!cursor) pollingCursors.set(botKey, cursor = createPollingCursor())
+  if (!cursor) pollingCursors.set(botKey, cursor = createPollingCursor(() => !!ctx.submissions))
   const guarded = createGuardedPollingFetch({
     botKey,
     generation,
@@ -5047,6 +5095,34 @@ async function pollingCommand(args: string[]): Promise<void> {
   if (!ok) process.exitCode = 1
 }
 
+function submissionDir(ctx: RuntimeContext) {
+  return join(iapeerRoot(), 'state', 'telegram', ctx.owner.personality, 'submissions')
+}
+
+async function openSubmissions(ctx: RuntimeContext) {
+  return Submissions.open(submissionDir(ctx), process.env.TELEGRAM_SUBMISSION,
+    submissionCommand(ctx.iapBin, ctx.cwd, iapEnv(ctx.owner)), {
+      log: logInbound,
+      watch(key, peer, text, delivered) {
+        const bot = ctx.bots.get(key)
+        const directory = readPeerDirectory()
+        const target = directory.byPersonality.get(peer)
+        if (!bot || !target || directory.byTelegramBot.get(key)?.personality !== peer) return
+        void watchPeerTurn(bot, ctx.ownerUserId, target,
+          p => p === ctx.owner.personality || directory.byPersonality.get(p)?.intelligence === 'natural',
+          delivered, { owner: ctx.owner.personality, text })
+      },
+      warn(key, id, phase) {
+        const verdict = phase === 'unknown' ? 'Статус доставки неизвестен, проверяю автоматически.'
+          : phase === 'cancelled' ? 'Доставка отменена оператором.'
+          : phase === 'rejected' ? 'Ядро не приняло сообщение.'
+          : 'Доставка требует проверки оператором.'
+        void ctx.bots.get(key)?.api.sendMessage(ctx.ownerUserId,
+          `${verdict} Не отправляйте повторно. ${phase}: ${id}`).catch(() => {})
+      },
+    })
+}
+
 async function runCommand(): Promise<void> {
   ensureScaffold()
   const owner = readPeerProfile(process.cwd())
@@ -5135,6 +5211,8 @@ async function runCommand(): Promise<void> {
     for (const [botKey, bot] of bots) void syncBotCommands(ctx, botKey, bot)
   }, commandsSyncMs)
   commandsSyncTimer.unref?.()
+  ctx.submissions = await openSubmissions(ctx)
+  ctx.submissions?.start()
   await Promise.all(
     Array.from(credentials.entries()).map(([key, credential]) =>
       startPolling(ctx, key, credential, initialPollers.get(key)!),

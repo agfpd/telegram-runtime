@@ -114,3 +114,13 @@ rewriting the profile or marker; an operator must coordinate protocol migrations
 ## Fixed values
 
 These are compiled in, not configurable: a message is chunked at 4096 characters, an attachment is capped at 50 MB, and voice files (`.ogg`/`.oga`) are sent as Telegram voice messages.
+
+## Durable inbound messages (submission v1)
+
+Existing installations use `iapeer send`. For the first switch, pause owner input, let legacy traffic finish, upgrade the core and verify that `iapeer submission --protocol` exits 0 with `{"version":1,"ready":true}`. Start the upgraded bridge with `TELEGRAM_SUBMISSION=1`. The first probe must succeed before polling starts. Look for `submission.enabled` and polling heartbeats before resuming. No automatic fallback: once enabled, even unsetting the variable or setting 0 retains v1. Keep the same owner and state directory. Do not downgrade to a bridge that ignores this queue.
+
+The bridge commits the prepared message, attachment bytes and request UUID to `$IAPEER_ROOT/state/telegram/<owner>/submissions/queue.sqlite` before confirming the Telegram offset. The source key is bot ID, chat ID and message ID. Do not delete the database or restore it independently. Delivered/cancelled entries keep deduplication metadata, not payloads. The normal media inbox is separate. Before commit, a download or storage failure holds that bot's polling; correct the underlying problem promptly, while Telegram still retains the update. Control commands and approval callbacks do not go through this queue.
+
+Delivery is FIFO per target, not across bots. Inspect `SELECT seq,id,target,phase,failures FROM inputs ORDER BY seq DESC LIMIT 20` read-only. Unknown results trigger status checks with backoff; only an unconfirmed UUID that the core cannot find may be submitted again with the same payload. Queued or sending is not delivery; delivered is runtime acceptance, not a model reply. Review holds later messages for that target until resolved in the core. Conflict/rejected stop automatic attempts and retain the failed payload for inspection. Do not resend uncertain messages.
+
+For emergency recovery only, after pausing input and reconciling outstanding requests, `TELEGRAM_SUBMISSION=legacy-new-only` freezes local v1 work and uses the old guarantees for **new** sources only. It does not stop jobs already in the core or guarantee ordering across that switch. Restore v1 with a compatible core and bridge, not by clearing the queue.
