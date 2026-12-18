@@ -38,7 +38,7 @@ async function run(name: string, id: string, intelligence: string, before = fals
   const base = before ? resolve(process.argv[2]) : process.cwd()
   const proc = Bun.spawn([process.execPath, '--preload', path('preload.ts'), join(base,'src/cli.ts'), 'run'], {
     cwd: target.cwd, env: { HOME: root, IAPEER_ROOT: path('iap'), PATH: '/usr/bin:/bin',
-      TELEGRAM_TYPING: '0', TELEGRAM_ACTIVITY: '0', TELEGRAM_APPROVAL: '0', TELEGRAM_NOTICES: '0',
+      TELEGRAM_TYPING: '0', TELEGRAM_ACTIVITY: '1', TELEGRAM_APPROVAL: '0', TELEGRAM_NOTICES: '0',
       TELEGRAM_RUNTIME_IAP_BIN: '/usr/bin/false', TELEGRAM_RUNTIME_IAPEER_BIN: '/usr/bin/false' },
     stdin: 'pipe', stderr: Bun.file(path('log')), stdout: 'ignore',
   })

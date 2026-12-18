@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Granular history begins at the initial public release (0.16.5); earlier work
 predates the public repository.
 
+## [0.31.18] - 2026-12-18
+
+- Use the existing per-agent /activity setting for both the action stream and all signatures, including proactive sends. Typing remains independent.
+
 ## [0.31.17] - 2026-12-18
 
 - Compact prompt size to whole thousands. Pair Codex usage only with the window in that sample. Include observed model identifiers and Codex turn reasoning effort when available, preserving the separate balance line.

@@ -41,3 +41,11 @@ test('plain URL expansion preserves payload and signs each retry chunk', async (
   expect(sent.every(t => t.length <= 4096 && t.endsWith('\n\nCodex'))).toBe(true)
   expect(sent.map(t => t.slice(0, -7)).join(' ')).toContain(url)
 })
+
+test('/activity persists both surfaces across restarts without muting typing or another bot', async () => {
+  const p = Bun.spawn([process.execPath, 'scripts/proof-activity-switch.ts'], { stdout: 'pipe', stderr: 'pipe' })
+  const [code, output, errors] = await Promise.all([p.exited, new Response(p.stdout).text(), new Response(p.stderr).text()])
+  if (code !== 0) throw Error(errors)
+  expect(output).toContain('start false typing=yes; stream false signature false')
+  expect(output).toContain('start true typing=yes; stream true signature true')
+}, 30000)

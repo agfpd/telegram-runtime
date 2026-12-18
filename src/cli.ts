@@ -1606,6 +1606,7 @@ const temporaryAnswers = new Map<string, {
   bot: Bot
   chat: string
   prepare: (runtime: string, budget: number) => PreparedFooter | undefined
+  mute: () => void
   landed: () => void
   retire: () => void
 }>()
@@ -2924,7 +2925,9 @@ async function watchPeerTurn(
 ): Promise<void> {
   const typingOn = process.env.TELEGRAM_TYPING !== '0'
   const activityOn = activityEnabledForPeer(target)
-  const temporary = activityOn && /^[1-9]\d*$/.test(chatId) && Number.isSafeInteger(Number(chatId))
+  // Keep a private typing-only watcher replaceable too: after /activity on
+  // the next inbound must not be blocked by an older, still busy off turn.
+  const temporary = /^[1-9]\d*$/.test(chatId) && Number.isSafeInteger(Number(chatId))
   temporaryAnswers.get(target.personality)?.retire()
   if (!typingOn && !activityOn) return
   if (activeWatchers.has(target.personality)) return
@@ -2991,6 +2994,7 @@ async function watchPeerTurn(
   if (activityOn && !temporary) activityCheckpoints.set(target.personality, () => (checkpointRequested = true))
 
   const journal = activityJournal(bot, chatId, target.personality)
+  let muted = !activityOn
   let answered = false
   let maintenance = false
   const discardStatus = () => {
@@ -3010,12 +3014,17 @@ async function watchPeerTurn(
   }
   if (temporary) temporaryAnswers.set(target.personality, {
     bot, chat: chatId, retire, started, generation: ++inboundGeneration,
+    mute() {
+      muted = true
+      pending.clear()
+      discardStatus()
+    },
     landed() {
       answered = true
       discardStatus()
     },
     prepare(runtime, budget) {
-      if (runtime !== 'codex' || runtime !== rt || maintenance || process.env.TELEGRAM_DRAFT_FOOTER === '0') return
+      if (muted || runtime !== 'codex' || runtime !== rt || maintenance || process.env.TELEGRAM_DRAFT_FOOTER === '0') return
       const now = Date.now()
       const source = reader?.remaining
       const initialTokens = source?.context ?? null
@@ -3036,6 +3045,7 @@ async function watchPeerTurn(
       // from subsequent work. The accepted chunk may be a plain fallback.
       const generation = inboundGeneration
       const attach = (receipt: ChunkReceipt) => {
+        if (muted) return
         // Late edits have independent state per Telegram chunk.
         let model = initialModel
         let bound = initialTokens || initialLimits || initialModel ? source : undefined
@@ -3094,7 +3104,7 @@ async function watchPeerTurn(
   const flush = async (active: boolean): Promise<void> => {
     if (temporary) {
       if (!active) discardStatus()
-      if (!active || answered || done) return
+      if (!active || muted || answered || done) return
     }
     if (!activityOn || (active && !reader)) return
     if (skipStatusFlush(active, statusMessageId !== null, frame > 0, allowSplashOnly)) return
@@ -3126,7 +3136,7 @@ async function watchPeerTurn(
           // Publish the id only after save: a concurrent answer/retirement
           // must not unlink before rename or strand a late send receipt.
           await journal.saveTemporary(msg.message_id)
-          if (answered || done) {
+          if (muted || answered || done) {
             void journal.remove(msg.message_id)
             return
           }
@@ -3414,23 +3424,21 @@ export async function handleActivityCommand(
   target: PeerRecord,
   cmd: 'on' | 'off' | 'status',
 ): Promise<void> {
-  if (cmd === 'status') {
-    const on = activityEnabledForPeer(target)
-    await bot.api
-      .sendMessage(chatId, `ℹ️ activity-стрим для ${target.personality}: ${on ? 'вкл' : 'выкл'}`)
-      .catch(() => {})
-    return
-  }
-  const want = cmd === 'on'
   try {
-    patchTelegramInterface(target.cwd, { activity: want }, true)
-    logActivity('toggle', { peer: target.personality, on: want })
-    await bot.api
-      .sendMessage(
-        chatId,
-        `${want ? '🟢' : '⚪️'} activity-стрим для ${target.personality} ${want ? 'включён' : 'выключен'}`,
-      )
-      .catch(() => {})
+    let on = activityEnabledForPeer(target)
+    if (cmd !== 'status') {
+      const want = cmd === 'on'
+      patchTelegramInterface(target.cwd, { activity: want }, true)
+      on = ACTIVITY_MASTER_ON && want
+      logActivity('toggle', { peer: target.personality, on })
+      const current = temporaryAnswers.get(target.personality)
+      if (!on && current?.bot === bot && current.chat === chatId) current.mute()
+    }
+    const state = on ? 'включены' : 'выключены'
+    const text = on && process.env.TELEGRAM_DRAFT_FOOTER === '0'
+      ? 'Лента действий включена, подпись отключена на сервере'
+      : 'Лента действий и подпись ' + state
+    await bot.api.sendMessage(chatId, target.personality + ': ' + text).catch(() => {})
   } catch (err) {
     await bot.api
       .sendMessage(chatId, `⚠️ activity для ${target.personality}: ${formatError(err)}`)
@@ -4118,7 +4126,7 @@ export function buildBotCommands(
     { command: 'new', description: 'restart the session (fresh, unconditional)' },
     { command: 'compact', description: 'compact the session context' },
     { command: 'stop', description: 'interrupt the current turn' },
-    { command: 'activity', description: 'toggle the activity stream (on/off/status)' },
+    { command: 'activity', description: 'activity stream and signature (on/off/status)' },
   ]
   const switchable = discovery.state === 'ok' ? discovery.runtimes.filter(isValidCommandName) : []
   const declaredCount = (target.runtimes?.length ? target.runtimes : [target.runtime]).length
@@ -5012,7 +5020,7 @@ async function sendOutboundToTelegram(ctx: RuntimeContext, envelope: IapEnvelope
   // its local passport, not a special identity or a list of destinations.
   const naturalTelegram = ctx.owner.intelligence === 'natural' && ctx.owner.runtimes.includes(RUNTIME) &&
     telegramInterface(ctx.owner).user_id === ctx.ownerUserId
-  if (naturalTelegram && process.env.TELEGRAM_DRAFT_FOOTER !== '0' && source &&
+  if (naturalTelegram && process.env.TELEGRAM_DRAFT_FOOTER !== '0' && source && activityEnabledForPeer(source) &&
       (envelope.fromIntelligence ?? source.intelligence ?? defaultIntelligenceForRuntime(envelope.fromRuntime)) === 'artificial') {
     const runtime = envelope.fromRuntime
     footer = { summary: runtimeLabel(runtime) }
