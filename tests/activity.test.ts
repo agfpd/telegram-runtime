@@ -126,7 +126,9 @@ describe('claudeLineEvents — tool_use extraction from a JSONL line', () => {
       { tool: 'Bash', label: 'list' },
     ])
     // → agent (linus): send KEPT as a gesture, labelled with the target
-    expect(claudeLineEvents(sendLine('linus'), isOperator)).toEqual([
+    const events = claudeLineEvents(sendLine('linus'), isOperator)
+    expect(renderActivity('Working', events, true)).toBe('Working…\n▸ Read: a.ts\n▸ send_to_peer → linus\n▸ Bash: list')
+    expect(events).toEqual([
       { tool: 'Read', label: 'a.ts' },
       { tool: 'send_to_peer', label: 'linus' },
       { tool: 'Bash', label: 'list' },

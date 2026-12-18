@@ -26,7 +26,7 @@ While the agent works on a reply, the chat shows a typing indicator — as in a 
 
 Optionally the bridge shows what the agent is doing right now — which tools it's using, what step it's on. `/activity on` and `/activity off` control both the stream and all message signatures for this agent. `/activity` or `/activity status` shows the saved setting. Typing is independent. It's on by default; turn it off if you don't want it.
 
-Codex activity uses native tool identifiers. A nested action replaces its generic exec wrapper; standalone exec appears on return. The bridge shows completed commands as e.g. `Ran git status` or `Ran python3`: a safe literal program name, not the command line. Compound commands may show literal topics without claiming every step executed. Other unsafe or unresolved commands retain `CommandExecution`. Peer sends show `iapeer.send_to_peer · peer`; operator replies are hidden.
+Codex activity uses native tool identifiers. A nested action replaces its generic exec wrapper; standalone exec appears on return. The bridge shows completed commands as e.g. `Ran git status` or `Ran python3`: a safe literal program name, not the command line. Compound commands may show literal topics without claiming every step executed. Other unsafe or unresolved commands retain `CommandExecution`. Peer sends show `iapeer.send_to_peer → peer`; operator replies are hidden.
 
 Outside private chats, a completed status is edited in place to one English line, e.g. `Codex · 48k/258k · sample-6 · medium`. Tokens are the most recent observed prompt size, not cumulative spend. Missing metrics are omitted. Pending edits are journaled locally (message ID and summary only); on restart an unfinished status reads `Interrupted`.
 

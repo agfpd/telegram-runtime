@@ -123,7 +123,7 @@ if (!process.argv[3]) {
   await Bun.sleep(90)
   const footer = '\n────────\nCodex\n48k' + weekly
   if (mode === 'native') {
-    assert(edits.some(t => t.includes('▸ Ran git status') && t.includes('▸ iapeer.send_to_peer · linus')))
+    assert(edits.some(t => t.includes('▸ Ran git status') && t.includes('▸ iapeer.send_to_peer → linus')))
     assert(!edits.some(t => /owner|PRIVATE|JavaScript|▸ exec/.test(t)))
   } else if (!['late', 'statusFailure'].includes(mode)) assert(edits.some(t => t.includes('FIRST')))
   if (mode === 'failed') {

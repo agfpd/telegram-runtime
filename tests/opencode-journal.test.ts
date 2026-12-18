@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { createOpencodeJournalParser, opencodeDir, opencodeStateBusy, opencodeToolName } from '../src/cli'
+import { renderActivity, createOpencodeJournalParser, opencodeDir, opencodeStateBusy, opencodeToolName } from '../src/cli'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
@@ -37,7 +37,9 @@ describe('createOpencodeJournalParser', () => {
     const isOp = (x: string) => x === 'arthur'
     const p = createOpencodeJournalParser(isOp)
     expect(p.events(line(1, 'message.part.updated', tool('s1', 'iapeer_send_to_peer', 'running', { personality: 'arthur' })))).toEqual([])
-    expect(p.events(line(2, 'message.part.updated', tool('s2', 'iapeer_send_to_peer', 'running', { personality: 'boris' })))).toEqual([
+    const events = p.events(line(2, 'message.part.updated', tool('s2', 'iapeer_send_to_peer', 'running', { personality: 'boris' })))
+    expect(renderActivity('Working', events, true)).toBe('Working…\n▸ send_to_peer → boris')
+    expect(events).toEqual([
       { tool: 'send_to_peer', label: 'boris' },
     ])
   })

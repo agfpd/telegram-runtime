@@ -52,14 +52,15 @@ await watchPeerTurn({ api }, 'local', target)
 console.log(process.argv[2], frames)
 assert.equal(frames.length, 4)
 assert(!frames.join('').includes('SECRET'))
-assert.equal(frames[3], process.argv[2] === 'before' ? 'Codex · <1s' : 'Codex')
+assert.equal(frames[3], 'Codex')
+const send = process.argv[2] === 'before' ? '▸ iapeer.send_to_peer · alice' : '▸ iapeer.send_to_peer → alice'
 assert(frames[2].includes('tail') && frames[2].includes('grep') && frames[2].includes('sed'))
 assert.deepEqual(frames[2].split('\n').filter(s => s.includes('iapeer.send_to_peer')), [
-  'iapeer.send_to_peer · alice',
-  'iapeer.send_to_peer · alice · telegram · queued',
-  'iapeer.send_to_peer · alice · telegram · confirmation pending',
-  'iapeer.send_to_peer · alice · channel unknown · failed',
-  'iapeer.send_to_peer · alice · channel unknown · unknown',
+  send,
+  send + ' · telegram · queued',
+  send + ' · telegram · confirmation pending',
+  send + ' · channel unknown · failed',
+  send + ' · channel unknown · unknown',
 ])
 TS
   env -i HOME="$root" PATH="$PATH" TELEGRAM_TYPING=0 TELEGRAM_TYPING_MIN_MS=250 \

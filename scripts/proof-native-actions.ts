@@ -32,7 +32,7 @@ for (const api of [old, candidate]) {
   const text = api.renderActivity('Working', events, true)
   console.log(api === old ? 'before' : 'after', text)
   if (api === candidate) {
-    assert(text.includes('iapeer.send_to_peer · linus') && text.includes('Ran git status'))
+    assert(text.includes('iapeer.send_to_peer → linus') && text.includes('Ran git status'))
     assert.equal(text.match(/▸ exec$/gm)?.length, 1)
     assert(!/PRIVATE|owner|JavaScript|snapshot|compose|strict|private|running/i.test(text))
   }

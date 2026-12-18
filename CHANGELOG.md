@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Granular history begins at the initial public release (0.16.5); earlier work
 predates the public repository.
 
+## [0.31.20] - 2026-12-18
+
+- Use an arrow before the recipient of visible send_to_peer actions in Codex, Claude Code and OpenCode. Keep routing and status separators unchanged.
+
 ## [0.31.19] - 2026-12-18
 
 - Separate the signature with a rule and group runtime/model/effort above context and limits. Use one consistent action marker, including peer delivery receipts. Preserve signatures on expanded plain retries and late edits.

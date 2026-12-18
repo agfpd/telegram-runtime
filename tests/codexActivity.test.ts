@@ -27,8 +27,8 @@ test('mixed exec: native completions, identical distinct sends, replay dedup, qu
   expect(renderActivity("", events, false)).toBe("Activity")
   {
     const text = renderActivity('Working', events, true)
-    expect(text.match(/iapeer\.send_to_peer · alice/g)).toHaveLength(5)
-    expect(text.match(/^▸ iapeer\.send_to_peer · alice$/gm)).toHaveLength(2)
+    expect(text.match(/iapeer\.send_to_peer → alice/g)).toHaveLength(5)
+    expect(text.match(/^▸ iapeer\.send_to_peer → alice$/gm)).toHaveLength(2)
     expect(text.split('\n')[0]).toBe('Working…')
     expect(text.split('\n').slice(1).every(line => /^▸ [^▸]+$/.test(line))).toBe(true)
     expect(text).toContain('queued')
@@ -96,7 +96,7 @@ test('acceptance takes priority over queue, unconfirmed is not failure; ids scop
 test('requested channel cannot look like a confirmed route', () => {
   const item = { ...api('request'), arguments: { personality: 'alice', runtime: 'web' }, result: {} }
   const text = renderActivity('Working', parser()(row(item)), true)
-  expect(text).toBe('Working…\n▸ iapeer.send_to_peer · alice · web (requested) · unknown')
+  expect(text).toBe('Working…\n▸ iapeer.send_to_peer → alice · web (requested) · unknown')
 })
 
 test('only a completed zero exit hides the shell status', () => {

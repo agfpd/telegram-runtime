@@ -2122,7 +2122,9 @@ export function skipStatusFlush(
 // preserved, never stripped wholesale.
 function gestureLine(e: ToolEvent): string {
   if (e.detail && e.tool === 'Ran' && e.label) return 'Ran ' + e.label
-  if (e.receipt) return e.tool + ' · ' + e.label
+  // Claude/OpenCode normalize the tool; Codex keeps its qualified receipt.
+  if (e.label && (e.tool === 'send_to_peer' || (e.receipt && e.tool === 'iapeer.send_to_peer')))
+    return e.tool + ' → ' + e.label
   return e.label ? `${e.tool}: ${e.label}` : e.tool
 }
 
