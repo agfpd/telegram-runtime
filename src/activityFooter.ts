@@ -1,11 +1,10 @@
-import { plainFallback, type Formatted } from './outboundFormat.ts'
+import { chunkFormatted, type Formatted } from './outboundFormat.ts'
 
-// Append outside all entities. Never split an answer or create a footer-only
-// notification; account for links expanded by the existing plain retry too.
-export function appendActivityFooter(chunks: Formatted[], summary: string, limit: number) {
-  const last = chunks.at(-1)
-  if (!last?.text.trim() || !summary) return
-  const suffix = '\n\n' + summary
-  if (last.text.length + suffix.length > limit || plainFallback(last).length + suffix.length > limit) return
-  last.text += suffix
+// Reserve space before splitting. Entity offsets refer to the body only;
+// never create a standalone notification for a signature.
+export function signedChunks(body: Formatted, summary: string, limit = 4096): Formatted[] {
+  const suffix = summary ? '\n\n' + summary : ''
+  const chunks = chunkFormatted(body, limit - suffix.length)
+  for (const chunk of chunks) chunk.text += suffix
+  return chunks
 }

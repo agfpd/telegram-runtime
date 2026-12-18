@@ -7,14 +7,16 @@ model, daemon, package installation or live Telegram endpoint required.
 base=$(mktemp -d)
 git archive v0.31.4 | tar -x -C "$base"
 ln -s "$PWD/node_modules" "$base/node_modules"
-sh scripts/proof-action-watch.sh "$base"
+old=$(mktemp -d)
+git archive v0.31.15 | tar -x -C "$old"
+sh scripts/proof-action-watch.sh "$old"
 bun scripts/proof-actions.ts "$base" /path/to/local/rollout-BORIS.jsonl /path/to/local/rollout-CUA.jsonl
 bun scripts/proof-actions.ts "$base" /path/to/local/rollout-BORIS.jsonl --dense
 ```
 
 The watcher proof uses real watchPeerTurn on disposable copies, temporary HOME,
 synthetic JSONL and a Bot API spy. The checkpoint lands between polls; duplicate
-and late receipts must not cause a fourth API call. The offline replay uses the
+and late receipts must not cause a fifth API call. The offline replay uses the
 local command and mixed-call recording (ordinals 2993 and 3525–3529) and optional CUA recording
 (ordinal 6174). Do not commit recordings. Replay prints only the selected
 display frames and counts. For the benchmark, action rows through 3529 are

@@ -69,19 +69,20 @@ if (!process.argv[3]) {
     },
     async deleteMessage() { return true },
   } }
-  const ctx = { ownerUserId: '123', bots: new Map([['mockbot', bot]]), credentials: new Map([['mockbot', { token: 'fake' }]]) }
+  const ctx = { owner: { personality: 'owner', intelligence: 'natural', runtimes: ['telegram'],
+    interfaces: { telegram: { user_id: '123' } } }, ownerUserId: '123', bots: new Map([['mockbot', bot]]), credentials: new Map([['mockbot', { token: 'fake' }]]) }
   const start = (text: string) => watchPeerTurn(bot, '123', target, undefined, undefined, { owner: 'owner', text })
   const first = start('Hello')
   input(mode === 'unmatched' ? 'Hello!' : 'Hello')
   await Bun.sleep(50)
-  const tight = 'x'.repeat(4096 - '\n\nCodex · <1s · 153,442 tokens'.length)
+  const tight = 'x'.repeat(4096 - '\n\nCodex · 153,442 tokens'.length)
   const sending = sendOutboundToTelegram(ctx, { message: mode === 'tight' ? tight : mode === 'long' ? 'x'.repeat(4200) : '**Answer**',
     attachments: [], fromPersonality: 'mock', fromRuntime: 'codex' })
   if (mode !== 'during') await sending
   await Bun.sleep(259)
   assert.equal(replies.length, mode === 'long' ? 2 : 1)
   const last = replies.at(-1)!
-  assert(last.text.endsWith('\n\nCodex · <1s'))
+  assert(last.text.endsWith(mode === 'before' ? '\n\nCodex · <1s' : '\n\nCodex'))
   const next = mode === 'next' ? start('Next') : undefined
   if (next) input('Next')
   if (mode === 'foreign') append('event_msg', { type: 'task_started' })
@@ -99,7 +100,7 @@ if (!process.argv[3]) {
   release()
   await Promise.all([sending, first, next])
   const skip = ['next', 'foreign', 'unmatched'].includes(mode)
-  assert.equal(edits.length, skip ? 0 : mode === 'split' ? 2 : 1)
+  assert.equal(edits.length, skip ? 0 : ['split', 'long'].includes(mode) ? 2 : 1)
   const line = mode === 'before' ? ' · 7d 30%' : ['tight', 'none'].includes(mode) ? '' :
     mode === 'both' ? '\n5h 60% ↻ ' + prefix + short.slice(11, 16) + ' · ' + weekly.slice(1) : weekly
   if (!skip) assert.deepEqual(edits.at(-1), { ...last, text: last.text + ' · 153,442 tokens' + line })

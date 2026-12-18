@@ -151,8 +151,7 @@ async function run(runtime: string, typingOnly = false) {
         payload: {
           turn_id: key,
           type: 'function_call',
-          name: 'exec_command',
-          arguments: JSON.stringify({ cmd: name }),
+          name, call_id: name, arguments: '{}',
         },
       })
     else if (runtime === 'claude')
@@ -160,7 +159,7 @@ async function run(runtime: string, typingOnly = false) {
         sessionId: session,
         type: 'assistant',
         parentUuid: key,
-        message: { content: [{ type: 'tool_use', name: 'Bash', input: { command: name } }] },
+        message: { content: [{ type: 'tool_use', name, input: {} }] },
       })
     else
       event('message.part.updated', {
@@ -168,7 +167,7 @@ async function run(runtime: string, typingOnly = false) {
           messageID: 'a' + key,
           id: name,
           type: 'tool',
-          tool: 'bash',
+          tool: name,
           state: { status: 'running', input: { command: name } },
         },
       })
@@ -256,7 +255,8 @@ async function run(runtime: string, typingOnly = false) {
         '</msg>\n</iap>\n'
     proc.stdin.write(wire + '\n')
     await proc.stdin.flush()
-    await until('outbound', () => calls().some((c) => c.text === answer))
+    const signature = runtime === 'codex' ? 'Codex' : runtime === 'claude' ? 'Claude Code' : 'OpenCode'
+    await until('outbound', () => calls().some((c) => c.text === answer + '\n\n' + signature))
     start()
     user('s2', marker)
     tool('s2', 'HIDDEN_C')
@@ -266,6 +266,9 @@ async function run(runtime: string, typingOnly = false) {
     await Bun.sleep(180)
     assert.equal(actions(), n, 'no typing refresh during service')
     assert.ok(!read(log).includes('HIDDEN'))
+    // A private status cannot reopen after an answer until a new inbound.
+    inject(3, 'next')
+    await until('next inbound', () => read(deliveries).includes('next'))
     user('r2', quote)
     tool('r2', 'VISIBLE_B')
     await until('activity resumed', () => actions() > n && (typingOnly || read(log).includes('VISIBLE_B')))

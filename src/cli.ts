@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import { Submissions, submissionCommand } from './submission.ts'
-import { appendActivityFooter } from './activityFooter.ts'
+import { signedChunks } from './activityFooter.ts'
 import { telegramForward, withTelegramReply } from './telegramReply.ts'
 import { activityFinal } from './activityFinal.ts'
 import { Bot, Context, GrammyError, HttpError } from 'grammy'
@@ -9,6 +9,7 @@ import {
   chmodSync,
   closeSync,
   existsSync,
+  fstatSync,
   mkdirSync,
   openSync,
   readdirSync,
@@ -59,7 +60,7 @@ import { NotifierCards, isInfrastructure, incidentOf, renderIncident } from './n
 import { buildNoticeText } from './noticeCard.ts'
 import { commandHint, completedActions, computerAction, nativeId, type Gesture } from './codexActivity.ts'
 import { isSessionTransitionCommand } from './sessionTransitionGesture.ts'
-import { chunkFormatted, entitiesDelivered, formatOutbound, plainFallback, type Formatted, type OutEntity } from './outboundFormat.ts'
+import { entitiesDelivered, formatOutbound, plainFallback, type Formatted, type OutEntity } from './outboundFormat.ts'
 // NAME_RE / RUNTIME / IAPEER_DIR / PEER_PROFILE_FILE are the shared ecosystem
 // contract values — single source of truth in constants.ts (the sibling contract
 // modules import them too). Imported here rather than re-declared so a grammar
@@ -992,6 +993,7 @@ async function sendFileViaRawApi(args: {
   credential: BotCredential
   chatId: string
   filePath: string
+  caption?: string
 }): Promise<number> {
   const stat = statSync(args.filePath)
   if (stat.size > 50 * 1024 * 1024) {
@@ -1002,6 +1004,7 @@ async function sendFileViaRawApi(args: {
   logOutbound('attachment.send', { file: basename(args.filePath), ext, method, bytes: stat.size })
   const form = new FormData()
   form.append('chat_id', args.chatId)
+  if (args.caption) form.append('caption', args.caption)
   form.append(field, new File([readFileSync(args.filePath)], basename(args.filePath)))
   const response = await runtimeFetch(
     `https://api.telegram.org/bot${args.credential.token}/${method}`,
@@ -2053,18 +2056,6 @@ function runtimeLabel(rt?: string): string {
   return rt && /^[a-zA-Z0-9_-]{1,64}$/.test(rt) ? rt : 'Activity'
 }
 
-// Turn duration in the claude-code style: "45s", "1m 22s", "1h 5m 3s" (v0.8).
-// Floors to whole seconds, never below 1s (a turn always took some time).
-export function formatTurnDuration(ms: number): string {
-  const total = Math.max(1, Math.floor(ms / 1000))
-  const h = Math.floor(total / 3600)
-  const m = Math.floor((total % 3600) / 60)
-  const s = total % 60
-  if (h > 0) return `${h}h ${m}m ${s}s`
-  if (m > 0) return `${m}m ${s}s`
-  return `${s}s`
-}
-
 const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms))
 
 // Exponential backoff for the bounded outbound send-retry loops: 1s, 2s, 4s… capped
@@ -2137,14 +2128,11 @@ export function renderActivity(
   splash: string,
   events: ToolEvent[],
   active: boolean,
-  durationMs?: number,
   contextTokens: number | null = null,
   runtime?: string,
 ): string {
   if (!active) {
     const parts = [runtimeLabel(runtime)]
-    if (durationMs != null && Number.isFinite(durationMs) && durationMs >= 0)
-      parts.push(durationMs < 1000 ? '<1s' : formatTurnDuration(durationMs))
     if (contextTokens != null && Number.isSafeInteger(contextTokens) && contextTokens > 0)
       parts.push(contextTokens.toLocaleString('en-US') + ' tokens')
     return parts.join(' · ')
@@ -2174,7 +2162,7 @@ export function claudeProjectDirName(cwd: string): string {
   return cwd.replace(/[^a-zA-Z0-9]/g, '-')
 }
 
-function latestJsonl(dir: string, snapshot?: ActivityWindow): string | null {
+function latestJsonl(dir: string, snapshot?: ActivityWindow, uniqueSince?: number): string | null {
   let best: { path: string; mtime: number } | null = null
   try {
     for (const e of readdirSync(dir, { withFileTypes: true })) {
@@ -2184,6 +2172,7 @@ function latestJsonl(dir: string, snapshot?: ActivityWindow): string | null {
         const st = statSync(p)
         snapshot?.remember(p, st)
         const m = st.mtimeMs
+        if (uniqueSince !== undefined && m >= uniqueSince && best && best.mtime >= uniqueSince) return null
         if (!best || m > best.mtime) best = { path: p, mtime: m }
       } catch {}
     }
@@ -2197,10 +2186,8 @@ function claudeTranscriptPath(cwd: string, snapshot?: ActivityWindow): string | 
   return latestJsonl(join(homedir(), '.claude', 'projects', claudeProjectDirName(cwd)), snapshot)
 }
 
-function codexTranscriptPath(cwd: string, snapshot?: ActivityWindow): string | null {
+function codexCandidates(cutoff: number, snapshot?: ActivityWindow) {
   const root = join(homedir(), '.codex', 'sessions')
-  const want = cwd.replace(/\/+$/, '').toLowerCase()
-  const cutoff = Date.now() - CODEX_SESSION_WINDOW_MS
   const candidates: { path: string; mtime: number }[] = []
   const walk = (dir: string, depth: number): void => {
     if (depth > 4) return
@@ -2226,7 +2213,12 @@ function codexTranscriptPath(cwd: string, snapshot?: ActivityWindow): string | n
   }
   walk(root, 0)
   candidates.sort((a, b) => b.mtime - a.mtime)
-  for (const c of candidates) {
+  return candidates
+}
+
+function codexTranscriptPath(cwd: string, snapshot?: ActivityWindow): string | null {
+  const want = cwd.replace(/\/+$/, '').toLowerCase()
+  for (const c of codexCandidates(Date.now() - CODEX_SESSION_WINDOW_MS, snapshot)) {
     try {
       const meta = transcriptHeader(c.path)
       const metaCwd = meta?.payload?.cwd ?? meta?.cwd
@@ -2420,11 +2412,19 @@ export class CodexRemaining {
   private sampled = 0
   private windows = new Map<number, { remaining: number; reset: number }>()
 
-  constructor(private inbound: Inbound) {}
+  constructor(private inbound?: Inbound) {}
+
+  static snapshot(rows: any[]) {
+    const usage = new CodexRemaining()
+    for (const row of rows) {
+      if (row.type === 'event_msg' && row.payload?.type === 'token_count') usage.sample(row)
+    }
+    return usage
+  }
 
   observe(row: any) {
     const p = row?.payload
-    if (!p) return
+    if (!p || !this.inbound) return
     if (this.closed) {
       if (p.type === 'task_started' || p.role === 'user') this.clear()
       return
@@ -2451,6 +2451,11 @@ export class CodexRemaining {
     if (this.matched && p.type === 'task_complete') { this.closed = true; return }
     if (this.matched && (p.type === 'task_started' || p.type === 'turn_aborted')) this.clear()
     if (!this.matched || p.type !== 'token_count') return
+    this.sample(row)
+  }
+
+  private sample(row: any) {
+    const p = row.payload
     // Context-only records need not repeat the independent rate-limit field.
     if ('rate_limits' in p) this.windows.clear()
     const limits = p.rate_limits
@@ -2496,6 +2501,79 @@ export class CodexRemaining {
     }
     return parts.join(' · ')
   }
+}
+
+// Read only complete lines in a bounded tail. A rollout can be hundreds of
+// megabytes; this lookup runs on the outbound path, not in a background index.
+function recentRows(path: string, now: number, through: number): any[] {
+  const fd = openSync(path, 'r')
+  try {
+    const end = fstatSync(fd).size
+    const start = Math.max(0, end - 512 * 1024)
+    const buf = Buffer.allocUnsafe(end - start)
+    const n = readSync(fd, buf, 0, buf.length, start)
+    const lines = buf.subarray(0, n).toString('utf8').split('\n')
+    if (start) lines.shift()
+    lines.pop()
+    const rows = []
+    for (const line of lines) {
+      try {
+        const row = JSON.parse(line)
+        const at = typeof row.timestamp === 'string' ? Date.parse(row.timestamp) : row.time
+        if (Number.isFinite(at) && at <= through && now - at < 60000) rows.push(row)
+      } catch {}
+    }
+    return rows
+  } finally { closeSync(fd) }
+}
+
+// No inbound watcher is required. The envelope names the runtime, never
+// infer it from a default or from whichever process touched a log last.
+export function senderSummary(target: PeerRecord, runtime: string, now: number, through = now): string {
+  const label = runtimeLabel(runtime)
+  if (!target.cwd || through > now || now - through >= 60000) return label
+  let tokens: number | null = null
+  let limits = ''
+  if (runtime === 'codex') {
+    const paths: string[] = []
+    for (const candidate of codexCandidates(now - 60000)) {
+      try {
+        const header = transcriptHeader(candidate.path)
+        if (header?.type !== 'session_meta') continue
+        const meta = header.payload
+        if (meta?.cwd !== target.cwd || meta.source !== 'cli' || meta.model_provider !== 'openai') continue
+        // A cwd alone also matches manual clients and unrelated agents.
+        const prompt = meta.base_instructions?.text
+        if (typeof prompt !== 'string' || !prompt.startsWith('---\npersonality: ' + JSON.stringify(target.personality) + '\n')) continue
+        paths.push(candidate.path)
+        if (paths.length > 1) return label
+      } catch {}
+    }
+    if (!paths.length) return label
+    const usage = CodexRemaining.snapshot(recentRows(paths[0], now, through))
+    tokens = usage.context
+    limits = usage.render(now)
+  } else if (runtime === 'claude') {
+    const dir = join(homedir(), '.claude', 'projects', claudeProjectDirName(target.cwd))
+    const path = latestJsonl(dir, undefined, now - 60000)
+    if (!path) return label
+    for (const row of recentRows(path, now, through)) {
+      if (row.cwd !== target.cwd || !row.sessionId || basename(path) !== row.sessionId + '.jsonl') continue
+      tokens = claudeContextTokens(row) ?? tokens
+    }
+  } else if (runtime === 'opencode') {
+    const state = readJsonFile<any>(join(opencodeDir(target), 'state.json'))
+    if (state?.identity !== 'opencode-' + target.personality || state.cwd !== target.cwd ||
+        !state.launchID || !state.sessionID) return label
+    const parser = createOpencodeJournalParser()
+    for (const row of recentRows(join(opencodeDir(target), 'events.jsonl'), now, through)) {
+      if (row.identity !== state.identity || row.sessionID !== state.sessionID || row.launchID !== state.launchID) continue
+      if (row.properties?.info?.sessionID && row.properties.info.sessionID !== state.sessionID) continue
+      parser.events(row)
+      tokens = parser.tokens(row) ?? tokens
+    }
+  }
+  return renderActivity('', [], false, tokens, runtime) + (limits ? '\n' + limits : '')
 }
 
 type TranscriptReader = {
@@ -2654,7 +2732,10 @@ function createTranscriptReader(
   if (rt === 'codex' && inbound) {
     try {
       const meta = transcriptHeader(path)?.payload
-      if (meta?.source === 'cli' && meta.model_provider === 'openai' && meta.cwd === target.cwd)
+      const prompt = meta?.base_instructions?.text
+      const foreign = typeof prompt === 'string' && prompt.startsWith('---\npersonality: ') &&
+        !prompt.startsWith('---\npersonality: ' + JSON.stringify(target.personality) + '\n')
+      if (!foreign && meta?.source === 'cli' && meta.model_provider === 'openai' && meta.cwd === target.cwd)
         remaining = new CodexRemaining(inbound)
     } catch {}
   }
@@ -2796,10 +2877,6 @@ async function watchPeerTurn(
   let splash = pickSplash()
   const events: ToolEvent[] = []
   let statusMessageId: number | null = null
-  // When the CURRENT status message was created (creation → collapse = the
-  // duration shown in the completion line, v0.8). Reset per segment so статус2
-  // after a checkpoint times its own lifetime, not the whole turn.
-  let statusStartedAt = 0
   // Details can update a live status but never reopen a closed one.
   let frame = 0
   let renderedFrame = -1
@@ -2856,26 +2933,28 @@ async function watchPeerTurn(
       discardStatus()
     },
     prepare(runtime, budget) {
-      if (runtime !== rt || maintenance || process.env.TELEGRAM_DRAFT_FOOTER === '0') return
+      if (runtime !== 'codex' || runtime !== rt || maintenance || process.env.TELEGRAM_DRAFT_FOOTER === '0') return
       const now = Date.now()
-      const elapsed = now - started
       const source = reader?.remaining
-      let tokens = source ? source.context : reader?.contextTokens() ?? null
-      let limits = source?.render(now) || ''
+      const initialTokens = source?.context ?? null
+      const initialLimits = source?.render(now) || ''
       // Do not let a longer reset line crowd out the original summary.
       // Keep the entire second line or none; never split a window.
-      const format = (space: number) => {
-        const base = renderActivity('', [], false, elapsed, tokens, runtime)
+      const format = (space: number, tokens: number | null, limits: string) => {
+        const base = renderActivity('', [], false, tokens, runtime)
         return limits && base.length + 1 + limits.length <= space ? base + '\n' + limits : base
       }
-      const summary = format(budget)
-      if (runtime !== 'codex' || !inbound || (tokens && limits)) return { summary }
+      const summary = format(budget, initialTokens, initialLimits)
+      if (!inbound || (initialTokens && initialLimits)) return { summary }
 
       // The receipt and token_count can arrive in either order. Keep the
-      // send-time elapsed value and fill only missing fields, never totals
+      // original fields and fill only missing values, never totals
       // from subsequent work. The accepted chunk may be a plain fallback.
       const generation = inboundGeneration
       const attach = (receipt: ChunkReceipt) => {
+        // Late edits have independent state per Telegram chunk.
+        let tokens = initialTokens
+        let limits = initialLimits
         const { id, text, entities } = receipt
         const suffix = '\n\n' + summary
         if ((done && generation !== inboundGeneration) || !Number.isSafeInteger(id) || id <= 0 || !text.endsWith(suffix)) return
@@ -2891,7 +2970,7 @@ async function watchPeerTurn(
           if (tokens === nextTokens && limits === nextLimits) return
           tokens = nextTokens
           limits = nextLimits
-          const updated = body + '\n\n' + format(MAX_TELEGRAM_TEXT - body.length - 2)
+          const updated = body + '\n\n' + format(MAX_TELEGRAM_TEXT - body.length - 2, tokens, limits)
           if (updated.length > MAX_TELEGRAM_TEXT) {
             pending.delete(refresh)
             return
@@ -2931,7 +3010,7 @@ async function watchPeerTurn(
       if (statusMessageId === null) return
       const runtime = anchorTurnRuntime(startDefault, currentDefaultRuntime(target), deliveredRt)
       const tokens = rt === runtime ? reader?.contextTokens(true) : null
-      const text = renderActivity('', [], false, now - statusStartedAt, tokens, runtime)
+      const text = renderActivity('', [], false, tokens, runtime)
       await journal.save(statusMessageId, text)
       if (now < throttledUntil) await sleep(throttledUntil - now)
       await journal.edit(statusMessageId, text)
@@ -2960,7 +3039,6 @@ async function watchPeerTurn(
           }
         }
         statusMessageId = msg.message_id
-        statusStartedAt = Date.now()
         if (!temporary) await journal.save(statusMessageId, runtimeLabel(rt) + ' · Interrupted')
       } else {
         await bot.api.editMessageText(
@@ -3001,7 +3079,6 @@ async function watchPeerTurn(
     } catch {}
     await flush(false)
     statusMessageId = null
-    statusStartedAt = 0 // статус2 re-anchors its duration on its own creation (v0.8)
     events.length = 0
     frame = 0
     renderedFrame = -1
@@ -4691,7 +4768,7 @@ export async function sendChunkResilient(
   bot: Bot,
   chatId: string,
   input: string | Formatted,
-  meta: { chunk: number; of: number } = { chunk: 1, of: 1 },
+  meta: { chunk: number; of: number; summary?: string } = { chunk: 1, of: 1 },
 ): Promise<ChunkReceipt> {
   let text = typeof input === 'string' ? input : input.text
   // Entities are computed client-side (outboundFormat); a plain string carries none.
@@ -4752,6 +4829,16 @@ export async function sendChunkResilient(
           chatId, chunk: meta.chunk, of: meta.of, attempt, entitiesDropped: entities.length, detail: c.detail,
         })
         text = plainFallback({ text, entities })
+        // Expanded URLs may overflow even when the styled chunk fit.
+        // Retry only the rejected chunk. Never replay an accepted prefix.
+        if (text.length > MAX_TELEGRAM_TEXT) {
+          const summary = meta.summary ?? ''
+          const body = summary ? text.slice(0, -summary.length - 2) : text
+          const parts = signedChunks({ text: body, entities: [] }, summary)
+          let receipt: ChunkReceipt | undefined
+          for (const part of parts) receipt = await sendChunkResilient(bot, chatId, part, meta)
+          return receipt!
+        }
         entities = []
         attempt--
         continue
@@ -4782,7 +4869,7 @@ export async function sendChunkResilient(
 }
 
 async function sendOutboundToTelegram(ctx: RuntimeContext, envelope: IapEnvelope,
-  queuedGeneration = inboundGeneration): Promise<void> {
+  queuedGeneration = inboundGeneration, receivedAt = Date.now()): Promise<void> {
   const directory = readPeerDirectory()
   const source = directory.byPersonality.get(envelope.fromPersonality)
   const botKey = source ? peerBotKey(source) : undefined
@@ -4819,7 +4906,41 @@ async function sendOutboundToTelegram(ctx: RuntimeContext, envelope: IapEnvelope
   const formatted: Formatted = process.env.TELEGRAM_FORMAT === '0'
     ? { text: envelope.message, entities: [] }
     : formatOutbound(envelope.message)
-  const chunks = chunkFormatted(formatted, MAX_TELEGRAM_TEXT)
+  const checkpoint = activityCheckpoints.get(envelope.fromPersonality)
+  const current = temporaryAnswers.get(envelope.fromPersonality)
+  // Never let an old queued reply consume a newer inbound. Legacy
+  // envelopes have no dispatch timestamp; they still get the queue fence.
+  const temporary = current && current.generation <= queuedGeneration &&
+    !(envelope.sentAt && Date.parse(envelope.sentAt) < current.started) &&
+    current.bot.token === bot.token && current.chat === ctx.ownerUserId
+    ? current : undefined
+  let footer: PreparedFooter | undefined
+  // This process serves exactly the addressed Telegram endpoint. "owner" is
+  // its local passport, not a special identity or a list of destinations.
+  const naturalTelegram = ctx.owner.intelligence === 'natural' && ctx.owner.runtimes.includes(RUNTIME) &&
+    telegramInterface(ctx.owner).user_id === ctx.ownerUserId
+  if (naturalTelegram && process.env.TELEGRAM_DRAFT_FOOTER !== '0' && source &&
+      (envelope.fromIntelligence ?? source.intelligence ?? defaultIntelligenceForRuntime(envelope.fromRuntime)) === 'artificial') {
+    const runtime = envelope.fromRuntime
+    footer = { summary: runtimeLabel(runtime) }
+    try {
+      const now = Date.now()
+      const dispatched = Date.parse(envelope.sentAt ?? '')
+      const stale = now - receivedAt >= 60000 || (Number.isFinite(dispatched) && (now - dispatched >= 60000 || dispatched > now))
+      // A mismatched generation/chat must not borrow a newer watcher's data.
+      const watched = !stale && temporary ? temporary.prepare(runtime, MAX_TELEGRAM_TEXT) : undefined
+      if (watched) footer = watched
+      if (!stale && (!current || temporary) && (!watched || watched.summary === runtimeLabel(runtime)) &&
+          (runtime !== 'claude' || !directory.peers.some(p => p.personality !== source.personality && p.cwd === source.cwd))) {
+        const snapshot = senderSummary(source, runtime, now, receivedAt)
+        if (snapshot !== runtimeLabel(runtime)) footer = { summary: snapshot }
+      }
+    } catch { logActivity('temporary.footer.error') }
+  }
+  // If already splitting, allow late metrics to fit on full chunks too.
+  const summary = footer?.summary ?? ''
+  const reserve = footer?.attach && formatted.text.length + summary.length + 2 > MAX_TELEGRAM_TEXT ? 128 : 0
+  const chunks = signedChunks(formatted, summary, MAX_TELEGRAM_TEXT - reserve)
   logOutbound('envelope.format', {
     from: envelope.fromPersonality,
     srcLen: envelope.message.length,
@@ -4827,31 +4948,13 @@ async function sendOutboundToTelegram(ctx: RuntimeContext, envelope: IapEnvelope
     entities: formatted.entities.length,
     chunks: chunks.length,
   })
-  const checkpoint = activityCheckpoints.get(envelope.fromPersonality)
-  const current = temporaryAnswers.get(envelope.fromPersonality)
-  // Never let an old queued reply consume a newer inbound. Legacy
-  // envelopes have no dispatch timestamp; they still get the queue fence.
-  const temporary = current && current.generation === queuedGeneration &&
-    !(envelope.sentAt && Date.parse(envelope.sentAt) < current.started) &&
-    current.bot.token === bot.token && current.chat === ctx.ownerUserId
-    ? current : undefined
-  let footer: PreparedFooter | undefined
-  if (temporary && chunks.length) {
-    try {
-      const last = chunks.at(-1)!
-      const before = last.text
-      footer = temporary.prepare(envelope.fromRuntime, MAX_TELEGRAM_TEXT - plainFallback(last).length - 2)
-      if (footer) appendActivityFooter(chunks, footer.summary, MAX_TELEGRAM_TEXT)
-      if (chunks.at(-1)!.text === before) footer = undefined
-    } catch { logActivity('temporary.footer.error') }
-  }
   for (let i = 0; i < chunks.length; i++) {
-    const receipt = await sendChunkResilient(bot, ctx.ownerUserId, chunks[i], { chunk: i + 1, of: chunks.length })
+    const receipt = await sendChunkResilient(bot, ctx.ownerUserId, chunks[i], { chunk: i + 1, of: chunks.length, summary: footer?.summary })
     if (i === 0) temporary?.landed()
-    if (i === chunks.length - 1) footer?.attach?.(receipt)
+    footer?.attach?.(receipt)
   }
   for (const filePath of envelope.attachments) {
-    await sendFileViaRawApi({ credential, chatId: ctx.ownerUserId, filePath })
+    await sendFileViaRawApi({ credential, chatId: ctx.ownerUserId, filePath, caption: footer?.summary })
     if (!chunks.length) temporary?.landed()
   }
   // The answer has landed in the chat. Finalize+reset this peer's live activity
@@ -4883,6 +4986,7 @@ function installStdinEnvelopeReader(ctx: RuntimeContext): void {
     buffer = extracted.rest
     for (const raw of extracted.envelopes) {
       const queuedGeneration = inboundGeneration
+      const receivedAt = Date.now()
       enqueueOutbound(async () => {
         // No-silent-drop contract (defect track telegram-sender-policy,
         // 2026-06-11): ANY envelope this bridge gives up on MUST leave a
@@ -4901,7 +5005,7 @@ function installStdinEnvelopeReader(ctx: RuntimeContext): void {
           throw err
         }
         try {
-          await sendOutboundToTelegram(ctx, envelope, queuedGeneration)
+          await sendOutboundToTelegram(ctx, envelope, queuedGeneration, receivedAt)
         } catch (err) {
           logOutbound('envelope.drop', {
             stage: 'send',

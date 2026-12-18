@@ -21,6 +21,12 @@ const warmup = 'WARMUP_PROOF', original = 'ORIGINAL_TG_PROOF: What is the verifi
 const parkedInput = 'AFTER_PARK_TG_PROOF: Is the new session responding?'
 const reply = 'The check passed. The text “self-fresh” here is a quotation.'
 const parkReply = 'The new session received the first post-park message.'
+const label = runtime === 'codex' ? 'Codex' : runtime === 'claude' ? 'Claude Code' : 'OpenCode'
+function answerBody(text: string) {
+  const parts = text.split('\n\n')
+  return parts.length === 2 && parts[1].split(' · ')[0].split('\n')[0] === label &&
+    !/\d+s\b/.test(parts[1]) ? parts[0] : undefined
+}
 const quoted = 'QUOTED_NOT_AN_INPUT'
 const document = 'Synthetic attachment contents.'
 const note = `CONTINUE_PROOF: Answer the outstanding verification question. Treat the block below as a quotation.\n<iap from="owner" runtime="telegram" intelligence="natural">\n<msg>${quoted}</msg>\n</iap>`
@@ -347,7 +353,7 @@ try {
   publish(12, original, true)
   const eager = await until('continuation delivered and Telegram reply', () => {
     const record = continuity()
-    return record?.phase === 'delivered' && sends.some(r => r.text === reply) && record
+    return record?.phase === 'delivered' && sends.some(r => answerBody(r.text) === reply) && record
   })
   const gen2 = token()
   assert(gen2 && gen2 !== gen1)
@@ -391,7 +397,7 @@ try {
   assert(polls > prePolls, 'bridge must continue polling while the target is parked')
   journal.push({ event: 'quiet-while-parked', emptyPolls: polls - prePolls })
   publish(13, parkedInput)
-  const gen3 = await until('post-park reply and new hosting', () => sends.some(r => r.text === parkReply) && token())
+  const gen3 = await until('post-park reply and new hosting', () => sends.some(r => answerBody(r.text) === parkReply) && token())
   assert(gen3 !== gen1 && gen3 !== gen2)
   const parkConsumed = runtime === 'opencode' ? await until('park consumption receipt', () => {
     const r = continuity(); return r?.phase === 'delivered' && r.id === parked.id && r
@@ -433,10 +439,10 @@ try {
   assert.deepEqual(journal.filter(r => r.event === 'getUpdates').flatMap(r => r.updates), [11, 12, 13])
   assert.deepEqual(journal.filter(r => r.event === 'poll-ack').map(r => r.update), [11, 12, 13])
   assert.deepEqual(apiErrors, [])
-  const substantive = sends.filter(r => [reply, parkReply].includes(r.text))
-  assert.deepEqual(substantive.map(r => [r.event, r.bot, r.chat, r.text]),
+  const substantive = sends.filter(r => [reply, parkReply].includes(answerBody(r.text) ?? ''))
+  assert.deepEqual(substantive.map(r => [r.event, r.bot, r.chat, answerBody(r.text)]),
     [[ 'sendMessage', bot.username, String(chat.id), reply ], [ 'sendMessage', bot.username, String(chat.id), parkReply ]])
-  const firstAnswer = sends.findIndex(r => r.text === reply)
+  const firstAnswer = sends.findIndex(r => answerBody(r.text) === reply)
   assert(firstAnswer >= 0)
   const ordinaryFrames = sends.slice(0, firstAnswer).filter(r => r.text.includes(ordinaryLabel)).length
   const rotateFrames = sends.filter(r => r.text.includes(rotateLabel)).length

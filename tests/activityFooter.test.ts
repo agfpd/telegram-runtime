@@ -1,19 +1,43 @@
 import { test, expect } from 'bun:test'
-import { appendActivityFooter } from '../src/activityFooter.ts'
-import { chunkFormatted, formatOutbound } from '../src/outboundFormat.ts'
+import { signedChunks } from '../src/activityFooter.ts'
+import { formatOutbound } from '../src/outboundFormat.ts'
 
-test('footer never changes chunk count or styled spans, fits the plain fallback too', () => {
-  const chunks = chunkFormatted(formatOutbound('a'.repeat(4095) + ' **bold**'))
-  const saved = structuredClone(chunks)
-  appendActivityFooter(chunks, 'Codex · 33s', 4096)
-  expect(chunks.length).toBe(2)
-  expect(chunks[0]).toEqual(saved[0])
-  expect(chunks[1].entities).toEqual(saved[1].entities)
-  expect(chunks[1].text).toBe('bold\n\nCodex · 33s')
-  for (const text of ['', 'x'.repeat(4096), 'x'.repeat(4069) + ' [link](https://example.org/path)']) {
-    const full = chunkFormatted(formatOutbound(text))
-    const before = structuredClone(full)
-    appendActivityFooter(full, 'Codex · 33s', 4096)
-    expect(full).toEqual(before)
+test('every chunk has an unstyled signature, including a formerly full chunk', () => {
+  const body = formatOutbound('**' + 'a'.repeat(4096) + '**')
+  const chunks = signedChunks(body, 'Codex')
+  expect(chunks).toHaveLength(2)
+  for (const chunk of chunks) {
+    expect(chunk.text.length).toBeLessThanOrEqual(4096)
+    expect(chunk.text.endsWith('\n\nCodex')).toBe(true)
+    expect(chunk.entities).toEqual([{ type: 'bold', offset: 0, length: chunk.text.length - 7 }])
   }
+  expect(chunks.map(c => c.text.slice(0, -7)).join('')).toBe(body.text)
+  expect(signedChunks(formatOutbound(''), 'Codex')).toEqual([])
+  expect(signedChunks(body, '')).toEqual([body])
+})
+
+test('outbound CLI signs for arbitrary natural Telegram recipients only', async () => {
+  const p = Bun.spawn([process.execPath, 'scripts/proof-sender-footer.ts'], { stdout: 'pipe', stderr: 'pipe' })
+  const [code, output, errors] = await Promise.all([p.exited, new Response(p.stdout).text(), new Response(p.stderr).text()])
+  if (code !== 0) throw Error(errors)
+  expect(output).toContain('river natural 202 6 OK')
+  expect(output).toContain('machine artificial 303 6 OK')
+}, 30000)
+
+test('plain URL expansion preserves payload and signs each retry chunk', async () => {
+  const { sendChunkResilient } = await import('../src/cli.ts')
+  const { GrammyError } = await import('grammy')
+  const sent: string[] = []
+  const bot = { api: { async sendMessage(_: string, text: string, opts: any) {
+    if (opts.entities.length) throw new GrammyError('bad', { ok: false, error_code: 400, description: 'invalid' }, 'sendMessage', {})
+    sent.push(text)
+    return { message_id: sent.length, text }
+  } } }
+  const url = 'https://example.org/' + 'q'.repeat(150)
+  const body = 'x'.repeat(4000) + ' [link](' + url + ')'
+  const [chunk] = signedChunks(formatOutbound(body), 'Codex')
+  await sendChunkResilient(bot as any, '123', chunk, { chunk: 1, of: 1, summary: 'Codex' })
+  expect(sent.length).toBe(2)
+  expect(sent.every(t => t.length <= 4096 && t.endsWith('\n\nCodex'))).toBe(true)
+  expect(sent.map(t => t.slice(0, -7)).join(' ')).toContain(url)
 })

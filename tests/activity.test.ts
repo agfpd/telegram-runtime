@@ -8,7 +8,6 @@ import {
   codexContextTokens,
   renderActivity,
   skipStatusFlush,
-  formatTurnDuration,
   pickSplash,
   claudeProjectDirName,
   parseActivityCommand,
@@ -248,11 +247,11 @@ describe('renderActivity — splash header, per-line gestures, full collapse (v0
     expect(renderActivity('Spinning', [], true)).toBe('Spinning…')
   })
   test('final is English metadata only; missing measurements are omitted', () => {
-    expect(renderActivity('Whirring', events, false, 33000, 47967, 'codex')).toBe('Codex · 33s · 47,967 tokens')
-    expect(renderActivity('', events, false, 82000, null, 'claude')).toBe('Claude Code · 1m 22s')
-    expect(renderActivity('', events, false, 999, NaN, 'opencode')).toBe('OpenCode · <1s')
-    expect(renderActivity('', events, false, undefined, -1, 'bad\nname')).toBe('Activity')
-    expect(renderActivity('Honking', [{ tool: 'A' }], true, 99000, 12345)).toBe('Honking…\n▸ A')
+    expect(renderActivity('Whirring', events, false, 47967, 'codex')).toBe('Codex · 47,967 tokens')
+    expect(renderActivity('', events, false, null, 'claude')).toBe('Claude Code')
+    expect(renderActivity('', events, false, NaN, 'opencode')).toBe('OpenCode')
+    expect(renderActivity('', events, false, -1, 'bad\nname')).toBe('Activity')
+    expect(renderActivity('Honking', [{ tool: 'A' }], true, 12345)).toBe('Honking…\n▸ A')
   })
   test('long active histories collapse older lines behind a leading "⋯"', () => {
     const many = Array.from({ length: 40 }, (_, i) => ({ tool: `T${i}` }))
@@ -262,21 +261,6 @@ describe('renderActivity — splash header, per-line gestures, full collapse (v0
     expect(lines[1]).toBe('⋯')
     expect(out.includes('▸ T0\n') || out.endsWith('▸ T0')).toBe(false) // oldest dropped
     expect(out.endsWith('▸ T39')).toBe(true) // newest kept
-  })
-})
-
-describe('formatTurnDuration — claude-code style elapsed (v0.8)', () => {
-  test('seconds, minutes, hours', () => {
-    expect(formatTurnDuration(5000)).toBe('5s')
-    expect(formatTurnDuration(45000)).toBe('45s')
-    expect(formatTurnDuration(82000)).toBe('1m 22s')
-    expect(formatTurnDuration(60000)).toBe('1m 0s')
-    expect(formatTurnDuration(3 * 3600_000 + 5 * 60_000 + 3000)).toBe('3h 5m 3s')
-  })
-  test('floors to whole seconds, never below 1s', () => {
-    expect(formatTurnDuration(1500)).toBe('1s')
-    expect(formatTurnDuration(0)).toBe('1s')
-    expect(formatTurnDuration(999)).toBe('1s')
   })
 })
 

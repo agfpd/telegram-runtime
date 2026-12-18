@@ -44,26 +44,23 @@ const api = {
       receipt('failed', { ok: false })
       receipt('unknown', { ok: null })
       done({ id: 'exec-1', type: 'CommandExecution', command: ['zsh', '-lc', 'tail SECRET | grep SECRET | sed SECRET'], status: 'completed', exit_code: 0 })
-      if (process.argv[2] === 'before') checkpointActivity('mock')
     } else if (frames.length === 3) checkpointActivity('mock')
     else if (frames.length === 4) receipt('late')
   }
 }
 await watchPeerTurn({ api }, 'local', target)
 console.log(process.argv[2], frames)
-assert.equal(frames.length, process.argv[2] === 'after' ? 4 : 3)
+assert.equal(frames.length, 4)
 assert(!frames.join('').includes('SECRET'))
-if (process.argv[2] === 'after') {
-  assert.equal(frames[3], 'Codex · <1s')
-  assert(frames[2].includes('In command: tail · grep · sed'))
-  assert.deepEqual(frames[2].split('\n').filter(s => s.startsWith('IAP')), [
-    'IAP → alice · telegram',
-    'IAP → alice · telegram · queued',
-    'IAP → alice · telegram · confirmation pending',
-    'IAP → alice · channel unknown · failed',
-    'IAP → alice · channel unknown · unknown',
-  ])
-} else assert(frames[2].includes('транспорт подтвердил'))
+assert.equal(frames[3], process.argv[2] === 'before' ? 'Codex · <1s' : 'Codex')
+assert(frames[2].includes('tail') && frames[2].includes('grep') && frames[2].includes('sed'))
+assert.deepEqual(frames[2].split('\n').filter(s => s.includes('iapeer.send_to_peer')), [
+  'iapeer.send_to_peer · alice',
+  'iapeer.send_to_peer · alice · telegram · queued',
+  'iapeer.send_to_peer · alice · telegram · confirmation pending',
+  'iapeer.send_to_peer · alice · channel unknown · failed',
+  'iapeer.send_to_peer · alice · channel unknown · unknown',
+])
 TS
   env -i HOME="$root" PATH="$PATH" TELEGRAM_TYPING=0 TELEGRAM_TYPING_MIN_MS=250 \
     TELEGRAM_TYPING_POLL_MS=100 TELEGRAM_ACTIVITY_EDIT_MS=10 TELEGRAM_ACTIVITY_POLL_MS=25 \
