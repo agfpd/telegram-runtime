@@ -1,96 +1,84 @@
 name: Publish
-
-# Publishes @agfpd/telegram-runtime to npm via trusted publishing (OIDC) — no stored
-# token, no OTP, no browser. npmjs.com trusted-publisher config must name this file:
-# agfpd / telegram-runtime / publish.yml.
-#
-# EXACT-BYTES INVARIANT: the registry receives exactly the archive the PM accepted, never
-# a CI rebuild. The bytes come from the GitHub Release asset of the tag
-# (agfpd-telegram-runtime-<version>.tgz) and must hash to the `sha256` input — the PM's
-# acceptance hash. Any mismatch fails the run before `npm publish`. Hence dispatch-only:
-# a bare tag push carries no accepted hash.
-#
-# Dispatch from main (`gh workflow run publish.yml --ref main -f tag=… -f sha256=…`): the
-# workflow file is main's, the tag is checked out for the test gate. The OIDC claim names
-# this file, which is what the trusted-publisher config matches.
-#
-# Provenance needs package.json `repository.url` == this repo. An archive accepted
-# without it (0.28.4) is published with provenance OFF rather than rebuilt — rebuilding
-# would break the invariant. Archives that carry the field get provenance.
-
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing version tag whose Release asset is published (e.g. v0.28.4)'
+        description: Existing version tag
         required: true
       sha256:
-        description: 'SHA-256 of the PM-accepted archive (64 hex)'
+        description: PM-accepted archive SHA-256
         required: true
+      mac_gate:
+        description: 'PM confirmation: exact mac-v1:commit:sha256 from mac-gate.sh'
+        required: true
+      publish:
+        description: Publish to npm (false = rehearsal only)
+        type: boolean
+        default: false
 
 permissions:
-  id-token: write # OIDC for npm trusted publishing
-  contents: read # checkout + release asset download
-
+  contents: read
 concurrency:
-  group: npm-publish
+  group: ${{ inputs.publish && 'npm-publish' || format('npm-check-{0}', github.run_id) }}
   cancel-in-progress: false
-
+env:
+  TAG: ${{ inputs.tag }}
+  WANT_SHA256: ${{ inputs.sha256 }}
+  MAC_GATE: ${{ inputs.mac_gate }}
 jobs:
-  publish:
-    runs-on: macos-latest
-    env:
-      TAG: ${{ inputs.tag }}
-      WANT_SHA256: ${{ inputs.sha256 }}
-      GH_TOKEN: ${{ github.token }}
+  verify:
+    runs-on: ubuntu-latest
     steps:
-      - name: Validate inputs
+      - name: Require main and explicit Mac confirmation
         run: |
-          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "bad tag: $TAG" >&2; exit 1; }
-          [[ "$WANT_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "sha256 must be 64 lowercase hex" >&2; exit 1; }
-      - uses: actions/checkout@v6
+          [[ "$GITHUB_REPOSITORY" == agfpd/telegram-runtime && "$GITHUB_REF" == refs/heads/main ]]
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$WANT_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$MAC_GATE" =~ ^mac-v1:([0-9a-f]{40}):[0-9a-f]{64}$ ]]
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: refs/tags/${{ inputs.tag }}
-      - uses: oven-sh/setup-bun@v2
-      - uses: actions/setup-node@v6
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Compare tag, source, release bytes and Mac confirmation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          commit=$(git rev-parse --verify "refs/tags/$TAG^{commit}")
+          git merge-base --is-ancestor "$commit" "$GITHUB_SHA"
+          asset="agfpd-telegram-runtime-${TAG#v}.tgz"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$asset" --dir "$RUNNER_TEMP"
+          python3 .github/release/verify.py . "$commit" "$TAG" "$RUNNER_TEMP/$asset" "$WANT_SHA256"
+          [[ "$MAC_GATE" == "mac-v1:$commit:$WANT_SHA256" ]]
+  publish:
+    needs: verify
+    if: ${{ inputs.publish == true && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      # No checkout, package installation or lifecycle scripts in this job.
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '24'
-          registry-url: 'https://registry.npmjs.org'
-          package-manager-cache: false # never cache in release builds
-      - run: npm install -g npm@latest # trusted publishing needs npm >= 11.5.1
-      - name: Tag matches package.json version
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - name: Recheck remote tag and accepted archive
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          ver="v$(node -p "require('./package.json').version")"
-          [ "$TAG" = "$ver" ] || { echo "tag $TAG != package.json $ver" >&2; exit 1; }
-      - name: Test gate on the tagged source
-        run: |
-          bun install --frozen-lockfile
-          bun run test
-          bun run typecheck
-      - name: Fetch the accepted archive and verify its bytes
-        run: |
-          ver="${TAG#v}"
-          asset="agfpd-telegram-runtime-${ver}.tgz"
-          mkdir -p "$RUNNER_TEMP/release"
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$asset" --dir "$RUNNER_TEMP/release"
-          tgz="$RUNNER_TEMP/release/$asset"
-          got="$(shasum -a 256 "$tgz" | cut -d' ' -f1)"
-          echo "archive sha256: $got"
-          [ "$got" = "$WANT_SHA256" ] || { echo "archive sha256 $got != accepted $WANT_SHA256 — refusing to publish" >&2; exit 1; }
-          meta="$(tar -xzOf "$tgz" package/package.json)"
-          name="$(node -e 'const p=JSON.parse(process.argv[1]);process.stdout.write(p.name)' "$meta")"
-          pver="$(node -e 'const p=JSON.parse(process.argv[1]);process.stdout.write(p.version)' "$meta")"
-          repo="$(node -e 'const p=JSON.parse(process.argv[1]);const r=p.repository;process.stdout.write(typeof r==="string"?r:(r&&r.url)||"")' "$meta")"
-          [ "$name" = "@agfpd/telegram-runtime" ] || { echo "archive name $name" >&2; exit 1; }
-          [ "v$pver" = "$TAG" ] || { echo "archive version $pver != $TAG" >&2; exit 1; }
-          if [ "$repo" = "git+https://github.com/${GITHUB_REPOSITORY}.git" ]; then prov=true; else prov=false; fi
-          echo "repository.url in archive: '${repo}' → provenance=$prov"
+          test "$(printf '%s\n' 11.5.1 "$(npm --version)" | sort -V | head -1)" = 11.5.1
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)
+          [[ "$MAC_GATE" == "mac-v1:$commit:$WANT_SHA256" ]]
+          asset="agfpd-telegram-runtime-${TAG#v}.tgz"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$asset" --dir "$RUNNER_TEMP"
+          tgz="$RUNNER_TEMP/$asset"
+          [[ "$(sha256sum "$tgz" | cut -d' ' -f1)" == "$WANT_SHA256" ]]
           echo "TGZ=$tgz" >> "$GITHUB_ENV"
-          echo "VER=$ver" >> "$GITHUB_ENV"
-          echo "NPM_CONFIG_PROVENANCE=$prov" >> "$GITHUB_ENV"
-          echo "WANT_INTEGRITY=sha512-$(openssl dgst -sha512 -binary "$tgz" | base64 | tr -d '\n')" >> "$GITHUB_ENV"
+          echo "VER=${TAG#v}" >> "$GITHUB_ENV"
+          echo "WANT_INTEGRITY=sha512-$(openssl dgst -sha512 -binary "$tgz" | base64 -w0)" >> "$GITHUB_ENV"
       - name: Publish the exact archive
-        run: npm publish "$TGZ" --access public
+        run: npm publish "$TGZ" --ignore-scripts --access public --provenance
       - name: Registry integrity equals the accepted archive
         # The registry replicates with lag: on 0.28.5 the per-version view 404'd for >2 min
         # after a successful publish. Poll the packument for up to 10 min; absence after
