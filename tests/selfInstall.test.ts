@@ -159,6 +159,26 @@ describe('selfInstall signature ordering/failure (sandbox + mock runners)', () =
       return { calls, run }
     }
 
+    test(`${mode}: upgrading a v1 owner needs explicit consent and a v2 binary`, () => {
+      const f = fixture()
+      try {
+        mkdirSync(join(f.env.IAPEER_ROOT, 'state/telegram/owner/submissions'), { recursive: true })
+        const h = runner(f,[ok])
+        const install = (upgrade: string, version: number) => {
+          Object.assign(f.env, { TELEGRAM_SUBMISSION_UPGRADE: upgrade })
+          return selfInstall({ ...f, platform: 'darwin', run(command,args,env) {
+            if (args[0] !== 'submission') return h.run(command,args,env)
+            expect(args).toEqual(['submission','--protocol','--binary-only'])
+            return {...ok,stdout:JSON.stringify({version,ready:false})}
+          } })
+        }
+        expect(() => install('',2)).toThrow('offline v2 upgrade')
+        expect(() => install('2',1)).toThrow('v2 core binary')
+        expect(h.calls).toEqual([])
+        expect(install('2',2).binMode).toBe(mode)
+      } finally { rmSync(f.dir, { recursive: true, force: true }) }
+    })
+
     for (const repair of [false, true]) {
       test(`${mode}: ${repair ? 'repair + re-verify' : 'valid signature'} precedes bin/manifest publication`, () => {
         const f = fixture()

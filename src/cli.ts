@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 import { CodexTurn, modelLabel } from './turnModel.ts'
+import { Capacity, ExpiredSource, hostPages, lockBudget, MEDIA_MAX, Oversized } from './queueStorage.ts'
 import { Submissions, submissionCommand } from './submission.ts'
 import { type ContextSize, promptSize, signature, signatureCaption, signatureSuffix, signedChunks } from './activityFooter.ts'
 import { telegramForward, withTelegramReply } from './telegramReply.ts'
@@ -945,6 +946,23 @@ function safeFilePart(value: string): string {
   return value.replace(/[^a-zA-Z0-9_-]/g, '') || 'file'
 }
 
+async function boundedDownload(response: Response) {
+  const reader = response.body?.getReader()
+  if (!reader) throw Error('missing Telegram download')
+  const parts: Uint8Array[] = []
+  let total = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) return Buffer.concat(parts)
+    total += value.length
+    if (total > MEDIA_MAX) {
+      await reader.cancel().catch(() => {})
+      throw new Oversized()
+    }
+    parts.push(value)
+  }
+}
+
 async function downloadTelegramFile(args: {
   bot: Bot
   token: string
@@ -952,8 +970,13 @@ async function downloadTelegramFile(args: {
   fileId: string
   uniqueId?: string
   kind: string
+  stage?: string
 }): Promise<string> {
-  const file = await args.bot.api.getFile(args.fileId)
+  const file = await args.bot.api.getFile(args.fileId).catch(err => {
+    if (args.stage && err instanceof GrammyError && err.error_code === 400 && /file is too big/i.test(err.description)) throw new Oversized()
+    throw err
+  })
+  if (args.stage && (file.file_size ?? 0) > MEDIA_MAX) throw new Oversized()
   if (!file.file_path) throw new TelegramRuntimeError('Telegram returned no file_path')
   const url = `https://api.telegram.org/file/bot${args.token}/${file.file_path}`
   const response = await runtimeFetch(url, { signal: AbortSignal.timeout(90000) })
@@ -962,13 +985,13 @@ async function downloadTelegramFile(args: {
   }
   const rawExt = file.file_path.includes('.') ? file.file_path.split('.').pop()! : args.kind
   const ext = rawExt.replace(/[^a-zA-Z0-9]/g, '') || args.kind
-  const dir = join(inboxRoot(), args.botKey)
+  const dir = args.stage ?? join(inboxRoot(), args.botKey)
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   const path = join(
     dir,
     `${Date.now()}-${safeFilePart(args.uniqueId ?? file.file_unique_id ?? args.fileId)}.${ext}`,
   )
-  const bytes = Buffer.from(await response.arrayBuffer())
+  const bytes = args.stage ? await boundedDownload(response) : Buffer.from(await response.arrayBuffer())
   if (file.file_size !== undefined && bytes.length !== file.file_size) {
     throw new TelegramRuntimeError('Telegram attachment length mismatch')
   }
@@ -3861,17 +3884,33 @@ async function handleInboundMessage(args: InboundArgs): Promise<void> {
   const source = [me.id, message.chat.id, message.message_id].join(':')
   // Returning releases the Telegram offset. Never return on a failed
   // download, unavailable registry, or local write failure. Do not retry
-  // non-idempotent control commands or the emergency legacy send.
+  // non-idempotent control commands.
   let retryable = true
   for (let n = 0; ; n++) {
     try {
       if (queue.seen(source)) return
-      await prepareInbound(args, { source, updateId: update.update_id, once: () => { retryable = false } })
+      const prepare = () => prepareInbound(args, { source, updateId: update.update_id, once: () => { retryable = false } })
+      if (args.attachment) {
+        const media = message[args.attachment.kind]
+        if ((Array.isArray(media) ? media.at(-1) : media)?.file_size > MEDIA_MAX) throw new Oversized()
+        await queue.stage(prepare)
+      } else await prepare()
       return
     } catch (err) {
       if (!retryable) throw err
+      if (err instanceof Oversized || err instanceof ExpiredSource) {
+        const text = err instanceof Oversized
+          ? 'Сообщение не принято: лимит 16 000 символов или 20 МиБ на файл. Разделите и отправьте заново.'
+          : 'Квитанция истекла или нарушен порядок сообщений. Проверьте доставку и при необходимости отправьте новым сообщением.'
+        // An expired source is not proof of delivery. Only acknowledge
+        // the explicit refusal once Telegram has accepted the warning.
+        const notified = await args.bot.api.sendMessage(args.ctx.ownerUserId, text, {
+          reply_parameters: { message_id: message.message_id, chat_id: message.chat.id, allow_sending_without_reply: true },
+        }, AbortSignal.timeout(OUTBOUND_SEND_TIMEOUT_MS)).then(() => true, () => false)
+        if (notified) return
+      }
       logInbound('submission.prepare-blocked', { bot: args.botKey, updateId: update.update_id, attempt: n + 1 })
-      if (n === 3) void args.bot.api.sendMessage(args.ctx.ownerUserId,
+      if (n === 3 || (n === 0 && err instanceof Capacity)) void args.bot.api.sendMessage(args.ctx.ownerUserId,
         'Не удаётся сохранить входящее сообщение. Приём на этом боте приостановлен, повторяю автоматически.').catch(() => {})
       await Bun.sleep(Math.min(30000, 1000 * 2 ** Math.min(n, 5)))
     }
@@ -3955,6 +3994,7 @@ async function prepareInbound(args: InboundArgs, durable?: {
       fileId: args.attachment.fileId,
       uniqueId: args.attachment.uniqueId,
       kind: args.attachment.kind,
+      stage: args.ctx.submissions?.ingest,
     })
     if (args.attachment.kind === 'voice') {
       // Deliver voice as a transcript, not an audio attachment. On STT failure
@@ -3991,15 +4031,13 @@ async function prepareInbound(args: InboundArgs, durable?: {
   deliveredText = withTelegramReply(message, deliveredText)
 
   if (durable && args.ctx.submissions) {
-    const saved = args.ctx.submissions.save({
+    const saved = await args.ctx.submissions.commit({
       source: durable.source, updateId: durable.updateId, bot: args.botKey, target: target.personality,
       message: deliveredText || '(message)', attachment: attachments[0],
     })
     durable.once()
-    if (!saved || !args.ctx.submissions.frozen) {
-      if (saved) void syncBotCommands(args.ctx, args.botKey, args.bot)
-      return
-    }
+    if (saved) void syncBotCommands(args.ctx, args.botKey, args.bot)
+    return
   }
 
   // Piggyback a slash-menu re-sync on owner interaction: the profile was just read, so
@@ -5297,7 +5335,10 @@ function submissionDir(ctx: RuntimeContext) {
 }
 
 async function openSubmissions(ctx: RuntimeContext) {
-  return Submissions.open(submissionDir(ctx), process.env.TELEGRAM_SUBMISSION,
+  const mode = process.env.TELEGRAM_SUBMISSION
+  const dir = submissionDir(ctx)
+  if ((!mode || mode === '0') && !existsSync(dir)) return
+  return Submissions.open(dir, mode,
     submissionCommand(ctx.iapBin, ctx.cwd, iapEnv(ctx.owner)), {
       log: logInbound,
       watch(key, peer, text, delivered) {
@@ -5311,13 +5352,15 @@ async function openSubmissions(ctx: RuntimeContext) {
       },
       warn(key, id, phase) {
         const verdict = phase === 'unknown' ? 'Статус доставки неизвестен, проверяю автоматически.'
+          : phase === 'capacity' ? 'Очередь ядра заполнена, отправку повторю автоматически.'
+          : phase === 'blocked' ? 'Очередь остановлена: требуется сверка с ядром.'
           : phase === 'cancelled' ? 'Доставка отменена оператором.'
           : phase === 'rejected' ? 'Ядро не приняло сообщение.'
           : 'Доставка требует проверки оператором.'
         void ctx.bots.get(key)?.api.sendMessage(ctx.ownerUserId,
           `${verdict} Не отправляйте повторно. ${phase}: ${id}`).catch(() => {})
       },
-    })
+    }, hostPages(dir))
 }
 
 async function runCommand(): Promise<void> {
@@ -5408,6 +5451,10 @@ async function runCommand(): Promise<void> {
     for (const [botKey, bot] of bots) void syncBotCommands(ctx, botKey, bot)
   }, commandsSyncMs)
   commandsSyncTimer.unref?.()
+  // Serialize the cross-owner quota scan as well as the per-bot locks.
+  if (process.env.TELEGRAM_SUBMISSION === '2' || existsSync(submissionDir(ctx))) {
+    releaseLocks.push(lockBudget(submissionDir(ctx)))
+  }
   ctx.submissions = await openSubmissions(ctx)
   ctx.submissions?.start()
   await Promise.all(

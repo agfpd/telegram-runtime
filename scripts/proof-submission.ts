@@ -81,6 +81,10 @@ process.stdin.on('data',b=>{
 `)
 put('shim', `#!/bin/sh
 echo "$1 $2" >> "$HOME/cli"
+if [ "$3" = --release ] && [ ! -f "$HOME/released" ]; then
+  "$CORE" "$@" > "$HOME/released" 2>> "$HOME/errors" || exit 1
+  exit 1
+fi
 if [ "$1" = submit ] && [ ! -f "$HOME/dropped" ]; then
   echo "$4" > "$HOME/id"
   if [ "$BEFORE" = 1 ]; then touch "$HOME/dropped"; exit 1; fi
@@ -140,7 +144,7 @@ const start = (n: number) => {
     cwd: owner.cwd, env: { ...env, CORE: bin, BEFORE: before ? '1' : '0', TELEGRAM_RUNTIME_IAP_BIN: path('shim'),
       TELEGRAM_RUNTIME_IAPEER_BIN: '/usr/bin/false', TELEGRAM_NOTICES: '0', TELEGRAM_APPROVAL: '0',
       TELEGRAM_ACTIVITY: '1', TELEGRAM_TYPING_POLL_MS: '80',
-      TELEGRAM_TYPING_MIN_MS: '10000', TELEGRAM_ACTIVITY_POLL_MS: '25', TELEGRAM_ACTIVITY_EDIT_MS: '40', TELEGRAM_SUBMISSION: n === 1 ? '1' : '' },
+      TELEGRAM_TYPING_MIN_MS: '10000', TELEGRAM_ACTIVITY_POLL_MS: '25', TELEGRAM_ACTIVITY_EDIT_MS: '40', TELEGRAM_SUBMISSION: n === 1 ? '2' : '' },
     stdin: 'pipe', stdout: 'ignore', stderr: Bun.file(path('bridge' + n)),
   })
 }
@@ -186,7 +190,8 @@ try {
   await until('footer for matching input', () => read('outbound').includes('48k/272k'))
   assert(read('outbound').includes('Answer\\n────────\\nCodex · sample-B · medium\\n48k/272k'))
   await until('receipts', () => rows().filter(r => r.phase === 'delivered').length === 2)
-  await Bun.sleep(1200)
+  await until('both released after lost release ACK', () => !!read('released') &&
+    db.query('SELECT id FROM inputs WHERE released=1').all().length === 2)
   assert.equal(rows().length, 2)
   assert.equal(rows()[0].id, read('id').trim())
   assert.equal(read('cli').match(/^submit /gm)?.length, before ? 3 : 2)

@@ -20,7 +20,8 @@
 // (the package now owns this path); a sandbox proof sets IAPEER_BIN_DIR so a test never
 // touches the real ~/.local/bin.
 
-import { chmodSync, copyFileSync, mkdirSync, rmSync, statSync } from 'fs'
+import { Database } from 'bun:sqlite'
+import { chmodSync, copyFileSync, mkdirSync, readdirSync, rmSync, statSync } from 'fs'
 import { homedir } from 'os'
 import { dirname, join } from 'path'
 import { BIN_NAME, PACKAGE_NAME } from './constants.ts'
@@ -61,6 +62,35 @@ export interface SelfInstallResult {
   binDir: string
   /** FU6 on-host docs scaffolding verdict (best-effort; never blocks the install). */
   docs: HostDocsResult
+}
+
+// The foundation's automatic cascade also runs this installer. Refuse
+// before publishing either file, so update-runtime won't restart a v1
+// router against incompatible code. Never probe a v1 CLI automatically:
+// its --protocol command itself opens the core database for writing.
+function guardSubmissionUpgrade(env: NodeJS.ProcessEnv, run: InstallCommandRunner) {
+  const root = join(resolveIapeerRoot(env), 'state', 'telegram')
+  if (!statSync(root, { throwIfNoEntry: false })) return
+  let needsUpgrade = false
+  for (const owner of readdirSync(root, { withFileTypes: true })) {
+    if (!owner.isDirectory()) continue
+    const dir = join(root, owner.name, 'submissions')
+    if (!statSync(dir, { throwIfNoEntry: false })) continue
+    const path = join(dir, 'queue.sqlite')
+    if (!statSync(path, { throwIfNoEntry: false })) { needsUpgrade = true; continue }
+    const db = new Database(path, { readonly: true })
+    try {
+      if (db.query<{user_version:number},[]>('PRAGMA user_version').get()?.user_version !== 2)
+        needsUpgrade = true
+    } finally { db.close() }
+  }
+  if (!needsUpgrade) return
+  if (env.TELEGRAM_SUBMISSION_UPGRADE !== '2')
+    throw Error('submission v1 detected; offline v2 upgrade required before replacing Telegram (docs/07)')
+  const result = run(env.TELEGRAM_RUNTIME_IAP_BIN ?? env.IAP_BIN ?? 'iapeer',
+    ['submission', '--protocol', '--binary-only'], env)
+  if (result.status !== 0 || JSON.parse(result.stdout)?.version !== 2)
+    throw Error('offline upgrade requires a submission v2 core binary')
 }
 
 /** Resolve the bin dir: IAPEER_BIN_DIR override → else ~/.local/bin. */
@@ -119,6 +149,7 @@ export function selfInstall(opts: SelfInstallOptions = {}): SelfInstallResult {
   const docsSource = opts.docsSource ?? join(dirname(sourceEntry), '..', 'docs')
   const execPath = opts.execPath ?? process.execPath
   const run = opts.run ?? runInstallCommand
+  guardSubmissionUpgrade(env, run)
   const binDir = resolveBinDir(env)
   const binPath = join(binDir, BIN_NAME)
 

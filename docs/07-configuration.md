@@ -115,12 +115,78 @@ rewriting the profile or marker; an operator must coordinate protocol migrations
 
 These are compiled in, not configurable: a message is chunked at 4096 characters, an attachment is capped at 50 MB, and voice files (`.ogg`/`.oga`) are sent as Telegram voice messages.
 
-## Durable inbound messages (submission v1)
+## Durable inbound messages (submission v2)
 
-Existing installations use `iapeer send`. For the first switch, pause owner input, let legacy traffic finish, upgrade the core and verify that `iapeer submission --protocol` exits 0 with `{"version":1,"ready":true}`. Start the upgraded bridge with `TELEGRAM_SUBMISSION=1`. The first probe must succeed before polling starts. Look for `submission.enabled` and polling heartbeats before resuming. No automatic fallback: once enabled, even unsetting the variable or setting 0 retains v1. Keep the same owner and state directory. Do not downgrade to a bridge that ignores this queue.
+Without a queue and without opt-in, legacy send is unchanged. Once enabled
+the queue is sticky; neither 0 nor legacy-new-only bypasses it. Controls
+and approval callbacks are not queue submissions.
 
-The bridge commits the prepared message, attachment bytes and request UUID to `$IAPEER_ROOT/state/telegram/<owner>/submissions/queue.sqlite` before confirming the Telegram offset. The source key is bot ID, chat ID and message ID. Do not delete the database or restore it independently. Delivered/cancelled entries keep deduplication metadata, not payloads. The normal media inbox is separate. Before commit, a download or storage failure holds that bot's polling; correct the underlying problem promptly, while Telegram still retains the update. Control commands and approval callbacks do not go through this queue.
+### Offline transition from core .183 / bridge .20
 
-Delivery is FIFO per target, not across bots. Inspect `SELECT seq,id,target,phase,failures FROM inputs ORDER BY seq DESC LIMIT 20` read-only. Unknown results trigger status checks with backoff; only an unconfirmed UUID that the core cannot find may be submitted again with the same payload. Queued or sending is not delivery; delivered is runtime acceptance, not a model reply. Review holds later messages for that target until resolved in the core. Conflict/rejected stop automatic attempts and retain the failed payload for inspection. Do not resend uncertain messages.
+Follow core docs/28-submission-upgrade in full. Before changing either
+store, pause ingress, drain **both** sides, reconcile uncertain/review
+work, stop all old writers including dormant launch jobs, and test a
+coordinated backup in isolation. The bridge database is
+`$IAPEER_ROOT/state/telegram/<owner>/submissions/queue.sqlite`.
+Check each existing v1 database read-only:
+`SELECT count(*) FROM inputs WHERE phase NOT IN ('delivered','cancelled','legacy','rejected','conflict')`
+must return zero. Resolve anomalous records separately; do not delete them.
+Check space and test migration on a copy before crossing the core boundary.
 
-For emergency recovery only, after pausing input and reconciling outstanding requests, `TELEGRAM_SUBMISSION=legacy-new-only` freezes local v1 work and uses the old guarantees for **new** sources only. It does not stop jobs already in the core or guarantee ordering across that switch. Restore v1 with a compatible core and bridge, not by clearing the queue.
+Do not use the .183 online updater. The operator runs
+`bash "$next" resolve-submission --upgrade-v2` offline from the verified
+.184 distribution in a real terminal. **The core commit is irreversible
+even before the bridge starts.** Record storeId. Install .184, start its
+worker and verify clean state per core docs/28. Set TELEGRAM_SUBMISSION=2
+in each owner's .iapeer/runtimes/telegram/launch.env before starting.
+With the .21 package verified and available and core pointing to the
+installed .184 executable, use the one-shot installer flag only:
+
+    TELEGRAM_SUBMISSION_UPGRADE=2 TELEGRAM_RUNTIME_IAP_BIN="$core" "$core" update-runtime telegram
+    "$core" start "$owner" telegram
+
+The update affects all users. Only start a previously active, still stopped
+managed peer. For manual supervisors see core docs/28. A detected v1 queue
+blocks automatic replacement. First open requires an authenticated v2 probe
+with ready=true and maxAccepted=0. Check submission.enabled, polling,
+one controlled delivery and release before reopening ingress. On failure
+keep ingress closed. The v2 schema fences .20 writers. Recover forward on
+the same stores; rollback only to compatible v2 binaries. Never restore a
+stale counter, change owner identity or independently reset either store.
+
+### Operation and limits
+
+All bots share a serialized ingest slot and one dispatch slot. The logical
+192 MiB ceiling per root budgets 48 MiB main including free pages, indexes
+and fences, 50 each for rollback and statement journals, 21 each for ingest
+and dispatch, 2 margin. Temporary sorting is in memory. Dormant stores reduce
+available space; a conflicting active writer or insufficient migration space
+stops startup. No online vacuum. Normal logs, delivered inbox and filesystem
+overhead are separate. External disk exhaustion requires restoring space.
+
+Prepared bytes are committed before advancing the Telegram offset. Local
+pressure evicts oldest released delivered/cancelled rows first; protected
+work reserves completion space. Exhaustion pauses that bot with a warning
+and automatic retries. Act promptly: Telegram does not retain updates forever.
+Exact bot/chat/message matches win. After eviction an unseen ID at or below
+that bot/chat boundary may be late **or** out of order. Reject explicitly,
+never replay; confirm notification before offset advancement. Same for
+oversize input (16000 UTF-16 units prepared, 20 MiB per incoming file).
+
+The bridge pins storeId and serializes admission by owner using v2:N:UUID.
+An ambiguous response triggers status before retry with the identical ID.
+Capacity (5) is not core acceptance. Status and terminal release continue
+independently. Only after local terminal commit, including rejections, retry
+--release until confirmed or expired. Expiry elsewhere, conflict or counter
+mismatch stops processing for reconciliation. Never resend disputed work.
+Inspect read-only: `SELECT seq,id,target,phase,failures,released FROM inputs ORDER BY seq DESC LIMIT 20`.
+Delivery means runtime acceptance, not a model reply. Review holds that
+target; rejected and legacy records are not eviction candidates.
+
+Isolated checks in a repository with dependencies and baseline history:
+
+    bun scripts/proof-queue-budget.ts
+    bun scripts/proof-queue-offset.ts
+    bun scripts/proof-queue-update.ts /path/to/iapeer
+    bun scripts/proof-submission.ts /path/to/iapeer
+    bun scripts/proof-submission.ts /path/to/iapeer --before-admission
