@@ -73,7 +73,7 @@ async function run(base: string, on: boolean, before = false) {
     const match = () => rows().find(r=>r.text?.startsWith(body))
     await until(()=>!!match())
     assert.equal(match().id,agent==='alpha'?7:8)
-    assert.equal(match().text,body+(signed?'\n\nCodex':''))
+    assert.equal(match().text,body+(signed?'\n────────\nCodex':''))
   }
   async function control(cmd: string, expected: boolean) {
     const start = rows().length

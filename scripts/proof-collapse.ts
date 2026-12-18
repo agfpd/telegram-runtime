@@ -79,5 +79,5 @@ if (!process.argv[3]) {
   assert.deepEqual(finals, [[1, prefix + (mode === 'before' ? ' · 47,967 tokens' : ' · 48k')], [3, prefix + (mode === 'before' ? ' · 50,001 tokens' : ' · 50k')]])
   assert(edits.some(([, t]) => t.includes('iapeer.send_to_peer')))
   assert(!edits.some(([id, t]) => id === 3 && /FIRST|iapeer/.test(t)))
-  assert.equal(messages[1], mode === 'before' ? 'Answer' : 'Answer\n\nCodex')
+  assert.equal(messages[1], mode === 'before' ? 'Answer' : 'Answer\n────────\nCodex')
 }

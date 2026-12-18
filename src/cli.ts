@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 import { CodexTurn, modelLabel } from './turnModel.ts'
 import { Submissions, submissionCommand } from './submission.ts'
-import { signedChunks } from './activityFooter.ts'
+import { type ContextSize, promptSize, signature, signatureCaption, signatureSuffix, signedChunks } from './activityFooter.ts'
 import { telegramForward, withTelegramReply } from './telegramReply.ts'
 import { activityFinal } from './activityFinal.ts'
 import { Bot, Context, GrammyError, HttpError } from 'grammy'
@@ -1599,6 +1599,7 @@ const activeWatchers = new Set<string>()
 // owner inbound; outbound callbacks capture that generation before any await.
 let inboundGeneration = 0
 type ChunkReceipt = { id: number; text: string; entities: OutEntity[] }
+const LATE_RESERVE = 192
 type PreparedFooter = { summary: string; attach?: (receipt: ChunkReceipt) => void }
 const temporaryAnswers = new Map<string, {
   generation: number
@@ -2051,8 +2052,6 @@ export function codexContextTokens(obj: unknown): number | null {
 
 // Keep the pair atomic through snapshot, live reader and delayed edits.
 // Other runtimes provide occupancy alone.
-type ContextSize = number | { used: number; capacity: number }
-
 function codexContext(row: any): ContextSize | null {
   const used = codexContextTokens(row)
   if (used === null) return null
@@ -2122,9 +2121,9 @@ export function skipStatusFlush(
 // feature — they show the substance of each call (see toolLabel) — so they are
 // preserved, never stripped wholesale.
 function gestureLine(e: ToolEvent): string {
-  if (e.detail && e.tool === 'Ran' && e.label) return '▸ Ran ' + e.label
+  if (e.detail && e.tool === 'Ran' && e.label) return 'Ran ' + e.label
   if (e.receipt) return e.tool + ' · ' + e.label
-  return e.label ? `▸ ${e.tool}: ${e.label}` : `▸ ${e.tool}`
+  return e.label ? `${e.tool}: ${e.label}` : e.tool
 }
 
 // Render the single status message. Plain text (no parse_mode): tool names like
@@ -2144,15 +2143,7 @@ export function renderActivity(
   model = '',
 ): string {
   if (!active) {
-    const parts = [runtimeLabel(runtime)]
-    const used = typeof contextTokens === 'number' ? contextTokens : contextTokens?.used
-    if (used != null && Number.isSafeInteger(used) && used > 0) {
-      const capacity = typeof contextTokens === 'object' ? contextTokens?.capacity : undefined
-      const k = (n: number) => Math.round(n / 1000) + 'k'
-      parts.push(k(used) + (capacity != null && Number.isSafeInteger(capacity) && capacity >= used ? '/' + k(capacity) : ''))
-    }
-    if (model) parts.push(model)
-    return parts.join(' · ')
+    return [runtimeLabel(runtime), promptSize(contextTokens), model].filter(Boolean).join(' · ')
   }
   const head = `${splash}…`
   if (events.length === 0) return head
@@ -2160,7 +2151,7 @@ export function renderActivity(
   let tail = ''
   let index = events.length
   while (index > 0 && events.length - index < ACTIVITY_MAX_STEPS) {
-    const line = '\n' + gestureLine(events[index - 1])
+    const line = '\n▸ ' + gestureLine(events[index - 1])
     const budget = MAX_TELEGRAM_TEXT - head.length - (index > 1 ? 2 : 0)
     if (tail.length + line.length > budget) {
       break
@@ -2644,7 +2635,7 @@ export function senderSummary(target: PeerRecord, runtime: string, now: number, 
       }
     }
   }
-  return renderActivity('', [], false, tokens, runtime, model) + (limits ? '\n' + limits : '')
+  return signature(label, model, tokens, limits)
 }
 
 type TranscriptReader = {
@@ -3029,15 +3020,10 @@ async function watchPeerTurn(
       const source = reader?.remaining
       const initialTokens = source?.context ?? null
       const initialLimits = source?.render(now) || ''
-      // Do not let a longer reset line crowd out the original summary.
-      // Keep the entire second line or none; never split a window.
       const initialModel = source?.model ?? ''
       const initialRevision = source?.turn.revision
-      const format = (space: number, tokens: ContextSize | null, limits: string, model: string) => {
-        const base = renderActivity('', [], false, tokens, runtime, model)
-        return limits && base.length + 1 + limits.length <= space ? base + '\n' + limits : base
-      }
-      const summary = format(budget, initialTokens, initialLimits, initialModel)
+      const label = runtimeLabel(runtime)
+      const summary = signature(label, initialModel, initialTokens, initialLimits, budget)
       if (!inbound || (initialTokens && initialLimits)) return { summary }
 
       // The receipt and token_count can arrive in either order. Keep the
@@ -3053,7 +3039,7 @@ async function watchPeerTurn(
         let tokens = initialTokens
         let limits = initialLimits
         const { id, text, entities } = receipt
-        const suffix = '\n\n' + summary
+        const suffix = signatureSuffix(summary)
         if ((done && generation !== inboundGeneration) || !Number.isSafeInteger(id) || id <= 0 || !text.endsWith(suffix)) return
         const body = text.slice(0, -suffix.length)
         let visible = text
@@ -3073,7 +3059,7 @@ async function watchPeerTurn(
           model = nextModel
           tokens = nextTokens
           limits = nextLimits
-          const updated = body + '\n\n' + format(MAX_TELEGRAM_TEXT - body.length - 2, tokens, limits, model)
+          const updated = body + signatureSuffix(signature(label, model, tokens, limits, MAX_TELEGRAM_TEXT - body.length))
           if (updated.length > MAX_TELEGRAM_TEXT) {
             pending.delete(refresh)
             return
@@ -4869,7 +4855,7 @@ export async function sendChunkResilient(
   bot: Bot,
   chatId: string,
   input: string | Formatted,
-  meta: { chunk: number; of: number; summary?: string } = { chunk: 1, of: 1 },
+  meta: { chunk: number; of: number; summary?: string; attach?: PreparedFooter['attach'] } = { chunk: 1, of: 1 },
 ): Promise<ChunkReceipt> {
   let text = typeof input === 'string' ? input : input.text
   // Entities are computed client-side (outboundFormat); a plain string carries none.
@@ -4934,11 +4920,15 @@ export async function sendChunkResilient(
         // Retry only the rejected chunk. Never replay an accepted prefix.
         if (text.length > MAX_TELEGRAM_TEXT) {
           const summary = meta.summary ?? ''
-          const body = summary ? text.slice(0, -summary.length - 2) : text
-          const parts = signedChunks({ text: body, entities: [] }, summary)
-          let receipt: ChunkReceipt | undefined
-          for (const part of parts) receipt = await sendChunkResilient(bot, chatId, part, meta)
-          return receipt!
+          const body = summary ? text.slice(0, -signatureSuffix(summary).length) : text
+          const parts = signedChunks({ text: body, entities: [] }, summary, MAX_TELEGRAM_TEXT - (meta.attach ? LATE_RESERVE : 0))
+          // The caller gets the last receipt. Register every preceding
+          // accepted part for the same late update, independently.
+          for (const part of parts.slice(0, -1)) {
+            const receipt = await sendChunkResilient(bot, chatId, part, meta)
+            meta.attach?.(receipt)
+          }
+          return sendChunkResilient(bot, chatId, parts.at(-1)!, meta)
         }
         entities = []
         attempt--
@@ -5040,7 +5030,7 @@ async function sendOutboundToTelegram(ctx: RuntimeContext, envelope: IapEnvelope
   }
   // If already splitting, allow late metrics to fit on full chunks too.
   const summary = footer?.summary ?? ''
-  const reserve = footer?.attach && formatted.text.length + summary.length + 2 > MAX_TELEGRAM_TEXT ? 192 : 0
+  const reserve = footer?.attach && formatted.text.length + signatureSuffix(summary).length > MAX_TELEGRAM_TEXT ? LATE_RESERVE : 0
   const chunks = signedChunks(formatted, summary, MAX_TELEGRAM_TEXT - reserve)
   logOutbound('envelope.format', {
     from: envelope.fromPersonality,
@@ -5050,12 +5040,12 @@ async function sendOutboundToTelegram(ctx: RuntimeContext, envelope: IapEnvelope
     chunks: chunks.length,
   })
   for (let i = 0; i < chunks.length; i++) {
-    const receipt = await sendChunkResilient(bot, ctx.ownerUserId, chunks[i], { chunk: i + 1, of: chunks.length, summary: footer?.summary })
+    const receipt = await sendChunkResilient(bot, ctx.ownerUserId, chunks[i], { chunk: i + 1, of: chunks.length, summary, attach: footer?.attach })
     if (i === 0) temporary?.landed()
     footer?.attach?.(receipt)
   }
   for (const filePath of envelope.attachments) {
-    await sendFileViaRawApi({ credential, chatId: ctx.ownerUserId, filePath, caption: footer?.summary })
+    await sendFileViaRawApi({ credential, chatId: ctx.ownerUserId, filePath, caption: signatureCaption(summary) || undefined })
     if (!chunks.length) temporary?.landed()
   }
   // The answer has landed in the chat. Finalize+reset this peer's live activity

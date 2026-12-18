@@ -1,4 +1,4 @@
-// bun scripts/proof-sender-footer.ts [path-to-0.31.16]
+// bun scripts/proof-sender-footer.ts [path-to-0.31.18]
 // Real CLI stdin, no Telegram updates, network, credentials, models or daemon.
 import assert from 'node:assert/strict'
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -54,7 +54,7 @@ async function run(name: string, id: string, intelligence: string, before = fals
         const row = JSON.parse(lines[count++])
         assert.equal(row.chat_id, id)
         assert.deepEqual(row.entities, [{ type: 'bold', offset: 0, length: body.length }])
-        assert.equal(row.text, intelligence !== 'natural' ? body : body + '\n\n' + signature)
+        assert.equal(row.text, intelligence !== 'natural' ? body : body + (before ? '\n\n' : '\n────────\n') + signature)
         if (body === 'First') console.log(row.text)
         return
       }
@@ -80,9 +80,9 @@ async function run(name: string, id: string, intelligence: string, before = fals
       JSON.stringify({ type: 'turn_context', timestamp: stamp(), payload: { turn_id, model, effort, cwd: source.cwd } }) + '\n'
     put(rollout, header('sender') + turn('a', 'sample-6.3', 'medium') + input + usage(215970, 0, 258400))
     put('.codex/sessions/rollout-other.jsonl', header('other') + usage(999999))
-    await send('codex','First',(before ? 'Codex · 215,970 tokens' : 'Codex · 216k/258k · sample-6.3 · medium') + limits)
+    await send('codex','First',(before ? 'Codex · 216k/258k · sample-6.3 · medium' : 'Codex · sample-6.3 · medium\n216k/258k') + (before ? limits : ' · ' + limits.slice(1)))
     appendFileSync(path(rollout), turn('b', 'other-2') + usage(162044))
-    await send('codex','Second',(before ? 'Codex · 162,044 tokens' : 'Codex · 162k · other-2') + limits)
+    await send('codex','Second',(before ? 'Codex · 162k · other-2' : 'Codex · other-2\n162k') + (before ? limits : ' · ' + limits.slice(1)))
     put(rollout, header('sender') + usage(123, -61000) + usage(456, 60000))
     await send('codex','Stale','Codex')
     put(rollout, header('sender') + usage(123))
@@ -91,14 +91,14 @@ async function run(name: string, id: string, intelligence: string, before = fals
     const project = source.cwd.replace(/[^a-zA-Z0-9]/g, '-')
     put('.claude/projects/' + project + '/active.jsonl', JSON.stringify({type:'assistant', cwd:source.cwd,
       sessionId:'active',timestamp:stamp(),message:{model:"sample-claude",usage:{input_tokens:42,cache_read_input_tokens:1000}}})+'\n')
-    await send('claude','Switch',before ? 'Claude Code · 1,042 tokens' : 'Claude Code · 1k · sample-claude')
+    await send('claude','Switch',before ? 'Claude Code · 1k · sample-claude' : 'Claude Code · sample-claude\n1k')
     const state = { identity:'opencode-sender', launchID:'launch', sessionID:'ses_main', cwd:source.cwd }
     put('iap/state/opencode/sender/state.json', state)
     put('iap/state/opencode/sender/events.jsonl', JSON.stringify({...state,schema:1,seq:1,time:Date.now(),
       type:'message.updated',properties:{info:{role:'assistant',modelID:'example/oc',tokens:{input:100,cache:{read:200}}}}})+'\n')
-    await send('opencode','Journal',before ? 'OpenCode · 300 tokens' : 'OpenCode · 0k · example/oc')
+    await send('opencode','Journal',before ? 'OpenCode · 0k · example/oc' : 'OpenCode · example/oc\n0k')
     assert.equal(readFileSync(path('messages'),'utf8').trim().split('\n').length, count)
-    console.log(before ? '0.31.16' : 'candidate', name, intelligence, id, count, 'OK')
+    console.log(before ? '0.31.18' : 'candidate', name, intelligence, id, count, 'OK')
   } finally {
     proc.kill('SIGKILL')
     await proc.exited

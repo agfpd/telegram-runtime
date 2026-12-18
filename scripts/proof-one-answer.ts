@@ -40,7 +40,7 @@ if (!process.argv[3]) {
   const action = (name: string) => append('response_item', { type: 'function_call', name, call_id: name })
   const reset = (Math.floor(Date.now() / 86400000) + 2) * 86400 + 6 * 3600 + 600
   const day = new Date(reset * 1000).toISOString()
-  const weekly = '\n7d 30% ↻ ' + day.slice(8, 10) + '.' + day.slice(5, 7) + ' 09:10'
+  const weekly = ' · 7d 30% ↻ ' + day.slice(8, 10) + '.' + day.slice(5, 7) + ' 09:10'
   const tokens = (input_tokens: number) => append('event_msg', { type: 'token_count',
     rate_limits: { limit_id: 'codex', primary: { window_minutes: 10080, used_percent: 70,
       resets_at: reset }, secondary: null },
@@ -121,9 +121,9 @@ if (!process.argv[3]) {
   } else action('FIRST')
   if (mode !== 'immediate') tokens(47967)
   await Bun.sleep(90)
-  const footer = '\n\nCodex · 47,967 tokens' + weekly
+  const footer = '\n────────\nCodex\n48k' + weekly
   if (mode === 'native') {
-    assert(edits.some(t => t.includes('Ran git status') && t.includes('iapeer.send_to_peer · linus')))
+    assert(edits.some(t => t.includes('▸ Ran git status') && t.includes('▸ iapeer.send_to_peer · linus')))
     assert(!edits.some(t => /owner|PRIVATE|JavaScript|▸ exec/.test(t)))
   } else if (!['late', 'statusFailure'].includes(mode)) assert(edits.some(t => t.includes('FIRST')))
   if (mode === 'failed') {
@@ -136,7 +136,7 @@ if (!process.argv[3]) {
     await sendOutboundToTelegram(ctx, { ...stale, sentAt: '2000-01-01T00:00:00Z' })
     ctx.ownerUserId = '124'
     await answer('Foreign')
-    assert.deepEqual(replies, ['Old\n\nCodex', 'Old\n\nCodex', 'Foreign'])
+    assert.deepEqual(replies, ['Old\n────────\nCodex', 'Old\n────────\nCodex', 'Foreign'])
     assert(!deletes.length)
     ctx.ownerUserId = '123'
   }
@@ -171,7 +171,7 @@ if (!process.argv[3]) {
     assert.deepEqual(deletes, [1])
     assert(history.get(3)?.includes('NEW') && !history.get(3)?.includes('FIRST'))
     await answer('Second')
-    assert.deepEqual(replies, ['First' + footer, 'Second\n\nCodex · 123 tokens' + weekly])
+    assert.deepEqual(replies, ['First' + footer, 'Second\n────────\nCodex\n0k' + weekly])
     await next
   } else if (mode !== 'none') {
     await answer('**Answer**')
@@ -184,7 +184,7 @@ if (!process.argv[3]) {
     if (mode === 'multiple' || mode === 'off') {
       await answer('Next')
       assert.deepEqual(replies, mode === 'off' ? ['Answer', 'Next'] :
-        ['Answer' + footer, 'Next\n\nCodex · 50,001 tokens' + weekly])
+        ['Answer' + footer, 'Next\n────────\nCodex\n50k' + weekly])
     }
     if (mode === 'stalled') release()
   }
@@ -216,7 +216,7 @@ if (!process.argv[3]) {
     assert.deepEqual([...history.values()], ['Codex · <1s · 47,967 tokens', 'Answer', 'Codex · <1s · 50,001 tokens'])
   } else {
     assert.deepEqual([...history.values()], replies)
-    if (mode === 'immediate') assert.deepEqual(replies, ['Answer\n\nCodex'])
+    if (mode === 'immediate') assert.deepEqual(replies, ['Answer\n────────\nCodex'])
     if (mode === 'after') assert.deepEqual(replies, ['Answer' + footer])
     assert.deepEqual([...new Set(deletes)], [...statuses])
     assert.equal(statuses.size, mode === 'adjacent' ? 2 : mode === 'statusFailure' ? 0 : 1)

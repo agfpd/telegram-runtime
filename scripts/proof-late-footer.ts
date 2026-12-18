@@ -75,14 +75,14 @@ if (!process.argv[3]) {
   const first = start('Hello')
   input(mode === 'unmatched' ? 'Hello!' : 'Hello')
   await Bun.sleep(50)
-  const tight = 'x'.repeat(4096 - '\n\nCodex · 153k/258k'.length)
+  const tight = 'x'.repeat(4096 - '\n────────\nCodex\n153k/258k'.length)
   const sending = sendOutboundToTelegram(ctx, { message: mode === 'tight' ? tight : mode === 'long' ? 'x'.repeat(4200) : '**Answer**',
     attachments: [], fromPersonality: 'mock', fromRuntime: 'codex' })
   if (mode !== 'during') await sending
   await Bun.sleep(259)
   assert.equal(replies.length, mode === 'long' ? 2 : 1)
   const last = replies.at(-1)!
-  assert(last.text.endsWith(mode === 'before' ? '\n\nCodex · <1s' : '\n\nCodex'))
+  assert(last.text.endsWith(mode === 'before' ? '\n\nCodex · <1s' : '\n────────\nCodex'))
   const next = mode === 'next' ? start('Next') : undefined
   if (next) input('Next')
   if (mode === 'foreign') append('event_msg', { type: 'task_started' })
@@ -104,8 +104,10 @@ if (!process.argv[3]) {
   assert.equal(edits.length, skip ? 0 : ['split', 'long'].includes(mode) ? 2 : 1)
   const line = mode === 'before' ? ' · 7d 30%' : ['tight', 'none'].includes(mode) ? '' :
     mode === 'both' ? '\n5h 60% ↻ ' + prefix + short.slice(11, 16) + ' · ' + weekly.slice(1) : weekly
-  if (!skip) assert.deepEqual(edits.at(-1), { ...last, text: last.text + (mode === 'before' ? ' · 153,442 tokens' : ' · 153k/258k') + (mode === 'both' ? ' · sample-6 · high' : '') + line })
+  const extra = mode === 'before' ? ' · 153,442 tokens' + line :
+    (mode === 'both' ? ' · sample-6 · high' : '') + '\n153k/258k' + line.replace(/^\n/, ' · ')
+  if (!skip) assert.deepEqual(edits.at(-1), { ...last, text: last.text + extra })
   assert(edits.every(e => e.text.length <= 4096))
   assert.equal(replies.length, mode === 'long' ? 2 : 1)
-  console.log(mode, 'sent:', replies.length, 'edits:', edits.length, (edits.at(-1) ?? last).text.split('\n\n').at(-1))
+  console.log(mode, 'sent:', replies.length, 'edits:', edits.length, (edits.at(-1) ?? last).text.split('\n────────\n').at(-1))
 }

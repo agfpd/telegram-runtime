@@ -33,6 +33,14 @@ Outside private chats, a completed status is edited in place to one English line
 All agents use temporary statuses without drafts in private chats. `TELEGRAM_TEMPORARY_PEER` and `TELEGRAM_DRAFT_PEER` are ignored. With Activity enabled in the private chat, a silent ordinary status shows actions until the first successful reply chunk or file. It is deleted separately, never converted to the answer. Later tools cannot reopen it before another inbound. Idle without a reply also clears it. Answers retain normal notification settings.
 Every agent message to a natural peer on the Telegram endpoint has a signature, including proactive and consecutive sends, when Activity is enabled. It appears outside text formatting on every chunk and as a caption on each file, not as an extra notification. The bridge serves only the addressed peer. There is no elapsed-time field. Set `TELEGRAM_DRAFT_FOOTER=0` to disable signatures.
 
+A single rule separates the answer from the signature. Missing fields and empty rows are omitted. Every visible action, including a delivery receipt, starts with `▸`. Example:
+
+```
+────────
+Codex · sample-6 · medium
+44k/258k · 7d 23% ↻ 22.12 09:10
+```
+
 The runtime comes from the envelope. Prompt size is rounded to the nearest thousand. Only a valid Codex window in the same measurement adds a denominator. Model identifiers come from Codex turn_context or the native Claude Code / OpenCode assistant record. Only Codex supplies a verified reasoning effort; missing fields are omitted. A matched Codex reply can gain missing fields by an edit if samples arrive late in that turn. Outside that watcher, the bridge reads a bounded tail of the sender’s native journal, using samples less than 60 seconds old at send time, no later than envelope receipt. Codex requires matching CLI metadata, working directory and personality; Claude Code requires a unique working directory and session; OpenCode requires the peer, launch and session. Unavailable or ambiguous metrics are omitted. Reported Codex 5-hour and weekly balances are shown only before reset and for samples under 60 seconds old. Reset times are in Moscow time: `↻ HH:mm` today, otherwise `↻ DD.MM HH:mm`.
 
 Cleanup is best effort. Restart retries signed temporary IDs for the same bot/chat; lost send receipts, crashes before journaling or denied deletion can leave a status behind. Matching uses the latest watcher, not a request ID: a reply dispatched after another inbound can belong to either request.

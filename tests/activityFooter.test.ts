@@ -1,17 +1,18 @@
 import { test, expect } from 'bun:test'
-import { signedChunks } from '../src/activityFooter.ts'
+import { signature, signatureSuffix, signedChunks } from '../src/activityFooter.ts'
 import { formatOutbound } from '../src/outboundFormat.ts'
 
 test('every chunk has an unstyled signature, including a formerly full chunk', () => {
   const body = formatOutbound('**' + 'a'.repeat(4096) + '**')
+  const suffix = '\n────────\nCodex'
   const chunks = signedChunks(body, 'Codex')
   expect(chunks).toHaveLength(2)
   for (const chunk of chunks) {
     expect(chunk.text.length).toBeLessThanOrEqual(4096)
-    expect(chunk.text.endsWith('\n\nCodex')).toBe(true)
-    expect(chunk.entities).toEqual([{ type: 'bold', offset: 0, length: chunk.text.length - 7 }])
+    expect(chunk.text.endsWith('\n────────\nCodex')).toBe(true)
+    expect(chunk.entities).toEqual([{ type: 'bold', offset: 0, length: chunk.text.length - suffix.length }])
   }
-  expect(chunks.map(c => c.text.slice(0, -7)).join('')).toBe(body.text)
+  expect(chunks.map(c => c.text.slice(0, -suffix.length)).join('')).toBe(body.text)
   expect(signedChunks(formatOutbound(''), 'Codex')).toEqual([])
   expect(signedChunks(body, '')).toEqual([body])
 })
@@ -36,10 +37,14 @@ test('plain URL expansion preserves payload and signs each retry chunk', async (
   const url = 'https://example.org/' + 'q'.repeat(150)
   const body = 'x'.repeat(4000) + ' [link](' + url + ')'
   const [chunk] = signedChunks(formatOutbound(body), 'Codex')
-  await sendChunkResilient(bot as any, '123', chunk, { chunk: 1, of: 1, summary: 'Codex' })
+  const ids: number[] = []
+  const last = await sendChunkResilient(bot as any, '123', chunk, {
+    chunk: 1, of: 1, summary: 'Codex', attach: receipt => ids.push(receipt.id),
+  })
+  expect([...ids, last.id]).toEqual([1, 2])
   expect(sent.length).toBe(2)
-  expect(sent.every(t => t.length <= 4096 && t.endsWith('\n\nCodex'))).toBe(true)
-  expect(sent.map(t => t.slice(0, -7)).join(' ')).toContain(url)
+  expect(sent.every(t => t.length <= 4096 && t.endsWith('\n────────\nCodex'))).toBe(true)
+  expect(sent.map(t => t.slice(0, -signatureSuffix('Codex').length)).join(' ')).toContain(url)
 })
 
 test('/activity persists both surfaces across restarts without muting typing or another bot', async () => {
@@ -49,3 +54,15 @@ test('/activity persists both surfaces across restarts without muting typing or 
   expect(output).toContain('start false typing=yes; stream false signature false')
   expect(output).toContain('start true typing=yes; stream true signature true')
 }, 30000)
+
+test('signature has no empty lines or dangling separators for partial metrics', () => {
+  const limits = '7d 23% ↻ 22.12 09:10'
+  const size = { used: 43999, capacity: 258400 }
+  const full = signature('Codex', 'sample-6 · medium', size, limits)
+  expect(signatureSuffix(full)).toBe('\n────────\nCodex · sample-6 · medium\n44k/258k · ' + limits)
+  expect(signature('Codex', '', null, limits)).toBe('Codex\n' + limits)
+  expect(signature('Codex', 'sample', null, '')).toBe('Codex · sample')
+  expect(signature('Codex', '', 44000, '')).toBe('Codex\n44k')
+  expect(signature('Codex', '', null, '')).toBe('Codex')
+  expect(signatureSuffix('')).toBe('')
+})

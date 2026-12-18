@@ -183,8 +183,8 @@ try {
   const stdin = bridge!.stdin as Bun.FileSink
   stdin.write('<iap from="agent" runtime="codex"><msg>Answer</msg></iap>\n')
   await stdin.flush()
-  await until('footer for matching input', () => read('outbound').includes('48k/272k · sample-B · medium'))
-  assert(read('outbound').includes('Answer\\n\\nCodex · 48k/272k · sample-B · medium'))
+  await until('footer for matching input', () => read('outbound').includes('48k/272k'))
+  assert(read('outbound').includes('Answer\\n────────\\nCodex · sample-B · medium\\n48k/272k'))
   await until('receipts', () => rows().filter(r => r.phase === 'delivered').length === 2)
   await Bun.sleep(1200)
   assert.equal(rows().length, 2)
