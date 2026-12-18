@@ -247,7 +247,7 @@ describe('renderActivity — splash header, per-line gestures, full collapse (v0
     expect(renderActivity('Spinning', [], true)).toBe('Spinning…')
   })
   test('final is English metadata only; missing measurements are omitted', () => {
-    expect(renderActivity('Whirring', events, false, 47967, 'codex')).toBe('Codex · 47,967 tokens')
+    expect(renderActivity('Whirring', events, false, 47967, 'codex')).toBe('Codex · 48k')
     expect(renderActivity('', events, false, null, 'claude')).toBe('Claude Code')
     expect(renderActivity('', events, false, NaN, 'opencode')).toBe('OpenCode')
     expect(renderActivity('', events, false, -1, 'bad\nname')).toBe('Activity')

@@ -35,7 +35,7 @@ if (!process.argv[3]) {
   append('session_meta', { cwd: root, source: 'cli', model_provider: 'openai' })
   const input = (text: string) => append('response_item', { type: 'message', role: 'user', content: [{ type: 'input_text',
     text: '<iap from="owner" runtime="telegram"><msg>' + text + '\n[iapeer taskId=01234567-0123-4567-89ab-0123456789ab]</msg></iap>' }] })
-  const usage = { info: { last_token_usage: { input_tokens: 153442 } } }
+  const usage = { info: { model_context_window: 258400, last_token_usage: { input_tokens: 153442 } } }
   const reset = (Math.floor(Date.now() / 86400000) + 2) * 86400 + 6 * 3600 + 600
   const day = new Date(reset * 1000).toISOString()
   const weekly = '\n7d 30% ↻ ' + day.slice(8, 10) + '.' + day.slice(5, 7) + ' 09:10'
@@ -75,7 +75,7 @@ if (!process.argv[3]) {
   const first = start('Hello')
   input(mode === 'unmatched' ? 'Hello!' : 'Hello')
   await Bun.sleep(50)
-  const tight = 'x'.repeat(4096 - '\n\nCodex · 153,442 tokens'.length)
+  const tight = 'x'.repeat(4096 - '\n\nCodex · 153k/258k'.length)
   const sending = sendOutboundToTelegram(ctx, { message: mode === 'tight' ? tight : mode === 'long' ? 'x'.repeat(4200) : '**Answer**',
     attachments: [], fromPersonality: 'mock', fromRuntime: 'codex' })
   if (mode !== 'during') await sending
@@ -86,6 +86,7 @@ if (!process.argv[3]) {
   const next = mode === 'next' ? start('Next') : undefined
   if (next) input('Next')
   if (mode === 'foreign') append('event_msg', { type: 'task_started' })
+  if (mode === 'both') append('turn_context', { turn_id: 'a', model: 'sample-6', effort: 'high' })
   if (mode === 'split') {
     append('event_msg', { type: 'token_count', ...limits })
     await Bun.sleep(50)
@@ -103,7 +104,7 @@ if (!process.argv[3]) {
   assert.equal(edits.length, skip ? 0 : ['split', 'long'].includes(mode) ? 2 : 1)
   const line = mode === 'before' ? ' · 7d 30%' : ['tight', 'none'].includes(mode) ? '' :
     mode === 'both' ? '\n5h 60% ↻ ' + prefix + short.slice(11, 16) + ' · ' + weekly.slice(1) : weekly
-  if (!skip) assert.deepEqual(edits.at(-1), { ...last, text: last.text + ' · 153,442 tokens' + line })
+  if (!skip) assert.deepEqual(edits.at(-1), { ...last, text: last.text + (mode === 'before' ? ' · 153,442 tokens' : ' · 153k/258k') + (mode === 'both' ? ' · sample-6 · high' : '') + line })
   assert(edits.every(e => e.text.length <= 4096))
   assert.equal(replies.length, mode === 'long' ? 2 : 1)
   console.log(mode, 'sent:', replies.length, 'edits:', edits.length, (edits.at(-1) ?? last).text.split('\n\n').at(-1))

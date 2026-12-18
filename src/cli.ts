@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { CodexTurn, modelLabel } from './turnModel.ts'
 import { Submissions, submissionCommand } from './submission.ts'
 import { signedChunks } from './activityFooter.ts'
 import { telegramForward, withTelegramReply } from './telegramReply.ts'
@@ -2039,14 +2040,23 @@ export function codexActivityParser(path: string, isOperator?: (peer: string) =>
 // payloads carrying info.last_token_usage (this turn) and info.total_token_usage
 // (session cumulative). Context OCCUPANCY = the last turn's input size
 // (input_tokens already includes the cached portion) — the same "prompt size now"
-// semantic as the claude path, so the "· N tokens" suffix means the same thing on
-// both runtimes. (Codex also reports info.model_context_window, deliberately
-// unused: we show the raw count, never a window-relative %.)
+// semantic as the Claude path. Never infer capacity from a model or another row.
 export function codexContextTokens(obj: unknown): number | null {
   const p = (obj as Record<string, any> | null)?.payload
   if (!p || typeof p !== 'object' || p.type !== 'token_count') return null
   const v = p.info?.last_token_usage?.input_tokens
-  return typeof v === 'number' && v > 0 ? v : null
+  return Number.isSafeInteger(v) && v > 0 ? v : null
+}
+
+// Keep the pair atomic through snapshot, live reader and delayed edits.
+// Other runtimes provide occupancy alone.
+type ContextSize = number | { used: number; capacity: number }
+
+function codexContext(row: any): ContextSize | null {
+  const used = codexContextTokens(row)
+  if (used === null) return null
+  const capacity = row.payload.info.model_context_window
+  return Number.isSafeInteger(capacity) && capacity >= used ? { used, capacity } : used
 }
 
 function runtimeLabel(rt?: string): string {
@@ -2128,13 +2138,19 @@ export function renderActivity(
   splash: string,
   events: ToolEvent[],
   active: boolean,
-  contextTokens: number | null = null,
+  contextTokens: ContextSize | null = null,
   runtime?: string,
+  model = '',
 ): string {
   if (!active) {
     const parts = [runtimeLabel(runtime)]
-    if (contextTokens != null && Number.isSafeInteger(contextTokens) && contextTokens > 0)
-      parts.push(contextTokens.toLocaleString('en-US') + ' tokens')
+    const used = typeof contextTokens === 'number' ? contextTokens : contextTokens?.used
+    if (used != null && Number.isSafeInteger(used) && used > 0) {
+      const capacity = typeof contextTokens === 'object' ? contextTokens?.capacity : undefined
+      const k = (n: number) => Math.round(n / 1000) + 'k'
+      parts.push(k(used) + (capacity != null && Number.isSafeInteger(capacity) && capacity >= used ? '/' + k(capacity) : ''))
+    }
+    if (model) parts.push(model)
     return parts.join(' · ')
   }
   const head = `${splash}…`
@@ -2345,11 +2361,13 @@ export function createOpencodeJournalParser(
 ): {
   events: (obj: unknown) => ToolEvent[]
   tokens: (obj: unknown) => number | null
+  accepted: () => boolean
 } {
   let lastSeq = -Infinity
   const seen = new Set<string>()
   let accepted = false
   return {
+    accepted: () => accepted,
     events(obj: unknown): ToolEvent[] {
       accepted = false
       const o = obj as Record<string, any> | null
@@ -2406,18 +2424,22 @@ function moscowParts(ms: number) {
 // before accepting a sample, even on a fresh-session replay.
 type Inbound = { owner: string; text: string }
 export class CodexRemaining {
-  context: number | null = null
+  context: ContextSize | null = null
   private matched = false
   private closed = false
   private sampled = 0
   private windows = new Map<number, { remaining: number; reset: number }>()
 
-  constructor(private inbound?: Inbound) {}
+  readonly turn: CodexTurn
+  get model() { return !this.inbound || this.matched ? this.turn.label : '' }
 
-  static snapshot(rows: any[]) {
-    const usage = new CodexRemaining()
+  constructor(private inbound?: Inbound, cwd?: string) { this.turn = new CodexTurn(cwd) }
+
+  static snapshot(rows: any[], cwd?: string) {
+    const usage = new CodexRemaining(undefined, cwd)
     for (const row of rows) {
       if (row.type === 'event_msg' && row.payload?.type === 'token_count') usage.sample(row)
+      else if (usage.turn.observe(row)) usage.resetMetrics()
     }
     return usage
   }
@@ -2429,6 +2451,7 @@ export class CodexRemaining {
       if (p.type === 'task_started' || p.role === 'user') this.clear()
       return
     }
+    if (this.turn.observe(row)) this.resetMetrics()
     if (row.type === 'response_item' && p.role === 'user' && p.type === 'message') {
       if (this.matched) { this.clear(); return }
       if (!Array.isArray(p.content)) return
@@ -2461,8 +2484,7 @@ export class CodexRemaining {
     const limits = p.rate_limits
     const at = typeof row.timestamp === 'string' ? Date.parse(row.timestamp) : NaN
     if (!Number.isFinite(at) || at < this.sampled || at > Date.now()) return
-    const tokens = codexContextTokens(row)
-    if (tokens && Number.isSafeInteger(tokens)) this.context = tokens
+    this.context = codexContext(row) ?? this.context
     if (limits?.limit_id !== 'codex') return
     this.sampled = at
     const seen = new Set<number>()
@@ -2482,6 +2504,12 @@ export class CodexRemaining {
   private clear() {
     this.matched = false
     this.closed = true
+    this.turn.reset()
+    this.resetMetrics()
+  }
+
+  private resetMetrics() {
+    this.sampled = 0
     this.context = null
     this.windows.clear()
   }
@@ -2505,7 +2533,7 @@ export class CodexRemaining {
 
 // Read only complete lines in a bounded tail. A rollout can be hundreds of
 // megabytes; this lookup runs on the outbound path, not in a background index.
-function recentRows(path: string, now: number, through: number): any[] {
+function recentRows(path: string, now: number, through: number, codex = false): any[] {
   const fd = openSync(path, 'r')
   try {
     const end = fstatSync(fd).size
@@ -2513,18 +2541,49 @@ function recentRows(path: string, now: number, through: number): any[] {
     const buf = Buffer.allocUnsafe(end - start)
     const n = readSync(fd, buf, 0, buf.length, start)
     const lines = buf.subarray(0, n).toString('utf8').split('\n')
-    if (start) lines.shift()
+    let carry = start ? lines.shift()! : ''
     lines.pop()
     const rows = []
+    let fresh = false
     for (const line of lines) {
       try {
         const row = JSON.parse(line)
         const at = typeof row.timestamp === 'string' ? Date.parse(row.timestamp) : row.time
-        if (Number.isFinite(at) && at <= through && now - at < 60000) rows.push(row)
+        if (!Number.isFinite(at) || at > through) continue
+        if (now - at < 60000) { rows.push(row); fresh = true }
+        else if (codex && turnMarker(row)) rows.push(row)
       } catch {}
+    }
+    if (!fresh) return []
+    // Long Codex turns can outlive both the sample TTL and the tail.
+    // Seek only structural records, never historic token counts or limits.
+    if (codex && start && !rows.some(turnMarker)) {
+      for (let pos = start, i = 0; pos && i < 16; i++) {
+        const size = Math.min(pos, buf.length)
+        pos -= size
+        if (readSync(fd, buf, 0, size, pos) !== size) break
+        const batch = (buf.subarray(0, size).toString('utf8') + carry).split('\n')
+        carry = batch.shift()!
+        for (const line of batch.reverse()) {
+          if (!/turn_context|task_started|task_complete|turn_aborted/.test(line)) continue
+          try {
+            const row = JSON.parse(line)
+            if (turnMarker(row) && Date.parse(row.timestamp) <= through) {
+              rows.unshift(row)
+              return rows
+            }
+          } catch {}
+        }
+        if (carry.length > buf.length) break
+      }
     }
     return rows
   } finally { closeSync(fd) }
+}
+
+function turnMarker(row: any) {
+  return row.type === 'turn_context' || (row.type === 'event_msg' &&
+    ['task_started', 'turn_aborted', 'task_complete'].includes(row.payload?.type))
 }
 
 // No inbound watcher is required. The envelope names the runtime, never
@@ -2532,7 +2591,8 @@ function recentRows(path: string, now: number, through: number): any[] {
 export function senderSummary(target: PeerRecord, runtime: string, now: number, through = now): string {
   const label = runtimeLabel(runtime)
   if (!target.cwd || through > now || now - through >= 60000) return label
-  let tokens: number | null = null
+  let tokens: ContextSize | null = null
+  let model = ''
   let limits = ''
   if (runtime === 'codex') {
     const paths: string[] = []
@@ -2550,7 +2610,8 @@ export function senderSummary(target: PeerRecord, runtime: string, now: number, 
       } catch {}
     }
     if (!paths.length) return label
-    const usage = CodexRemaining.snapshot(recentRows(paths[0], now, through))
+    const usage = CodexRemaining.snapshot(recentRows(paths[0], now, through, true), target.cwd)
+    model = usage.model
     tokens = usage.context
     limits = usage.render(now)
   } else if (runtime === 'claude') {
@@ -2559,7 +2620,12 @@ export function senderSummary(target: PeerRecord, runtime: string, now: number, 
     if (!path) return label
     for (const row of recentRows(path, now, through)) {
       if (row.cwd !== target.cwd || !row.sessionId || basename(path) !== row.sessionId + '.jsonl') continue
-      tokens = claudeContextTokens(row) ?? tokens
+      if (row.isSidechain) continue
+      if (row.type === 'user' && typeof row.message?.content === 'string') { tokens = null; model = '' }
+      if (row.type === 'assistant') {
+        model = modelLabel(row.message?.model)
+        tokens = claudeContextTokens(row)
+      }
     }
   } else if (runtime === 'opencode') {
     const state = readJsonFile<any>(join(opencodeDir(target), 'state.json'))
@@ -2570,10 +2636,14 @@ export function senderSummary(target: PeerRecord, runtime: string, now: number, 
       if (row.identity !== state.identity || row.sessionID !== state.sessionID || row.launchID !== state.launchID) continue
       if (row.properties?.info?.sessionID && row.properties.info.sessionID !== state.sessionID) continue
       parser.events(row)
-      tokens = parser.tokens(row) ?? tokens
+      const info = row.properties?.info
+      if (parser.accepted() && row.type === 'message.updated' && info?.role) {
+        model = info.role === 'assistant' ? modelLabel(info.modelID) : ''
+        tokens = parser.tokens(row)
+      }
     }
   }
-  return renderActivity('', [], false, tokens, runtime) + (limits ? '\n' + limits : '')
+  return renderActivity('', [], false, tokens, runtime, model) + (limits ? '\n' + limits : '')
 }
 
 type TranscriptReader = {
@@ -2582,7 +2652,8 @@ type TranscriptReader = {
   live: () => boolean
   path: string
   poll: () => ToolEvent[]
-  contextTokens: (consume?: boolean) => number | null
+  model: () => string
+  contextTokens: (consume?: boolean) => ContextSize | null
 }
 
 // Mid-turn stale-binding self-heal gate (pure). A peer woken FRESH creates its
@@ -2716,7 +2787,7 @@ function createTranscriptReader(
   if (!path) return null
   const oc = rt === 'opencode' ? createOpencodeJournalParser(isOperator, opencodeMcpClients(target)) : null
   const parse = oc ? oc.events : rt === 'codex' ? codexActivityParser(path, isOperator) : claudeLineEvents
-  const tokensOf = oc ? oc.tokens : rt === 'codex' ? codexContextTokens : claudeContextTokens
+  const tokensOf = oc ? oc.tokens : rt === 'codex' ? codexContext : claudeContextTokens
   const dir = assessmentDir(iapeerRoot())
   const guard = assessmentEnabled(dir) ? new AssessmentActivity(dir, rt, rt + '-' + target.personality, path) : null
   const tail = createLineTail(path, false, (end, ino) => {
@@ -2726,7 +2797,9 @@ function createTranscriptReader(
     return offset
   }, window)
   if (!tail) return null
-  let lastTokens: number | null = null
+  let lastTokens: ContextSize | null = null
+  const turn = new CodexTurn(target.cwd)
+  let model = ''
   let live = false
   let remaining: CodexRemaining | undefined
   if (rt === 'codex' && inbound) {
@@ -2736,7 +2809,7 @@ function createTranscriptReader(
       const foreign = typeof prompt === 'string' && prompt.startsWith('---\npersonality: ') &&
         !prompt.startsWith('---\npersonality: ' + JSON.stringify(target.personality) + '\n')
       if (!foreign && meta?.source === 'cli' && meta.model_provider === 'openai' && meta.cwd === target.cwd)
-        remaining = new CodexRemaining(inbound)
+        remaining = new CodexRemaining(inbound, target.cwd)
     } catch {}
   }
   return {
@@ -2744,6 +2817,7 @@ function createTranscriptReader(
     path,
     live: () => live,
     silent: () => guard?.silent() ?? false,
+    model: () => rt === 'codex' ? turn.label : model,
     contextTokens(consume = false) {
       const value = lastTokens
       if (consume) lastTokens = null
@@ -2766,6 +2840,7 @@ function createTranscriptReader(
           if (!window.current(rt, path, obj)) continue
           const row = obj as Record<string, any>
           if (rt === 'codex' && row.type === 'event_msg' && row.payload?.type === 'task_started') live = true
+          if (rt === 'codex' && turn.observe(row)) lastTokens = null
           remaining?.observe(row)
           const gestures = parse(obj, isOperator)
           if (gestures.length && window.first(rt, path, obj)) {
@@ -2773,7 +2848,14 @@ function createTranscriptReader(
             events.push(...gestures)
           }
           const t = tokensOf(obj)
-          if (t !== null) lastTokens = t
+          if (rt === 'claude' && !row.isSidechain && row.type === 'assistant') {
+            model = modelLabel(row.message?.model)
+            lastTokens = t
+          } else if (oc?.accepted() && row.type === 'message.updated' && row.properties?.info?.role) {
+            const info = row.properties.info
+            model = info.role === 'assistant' ? modelLabel(info.modelID) : ''
+            lastTokens = t
+          } else if (t !== null) lastTokens = t
         }
         return events
       } catch {
@@ -2940,11 +3022,13 @@ async function watchPeerTurn(
       const initialLimits = source?.render(now) || ''
       // Do not let a longer reset line crowd out the original summary.
       // Keep the entire second line or none; never split a window.
-      const format = (space: number, tokens: number | null, limits: string) => {
-        const base = renderActivity('', [], false, tokens, runtime)
+      const initialModel = source?.model ?? ''
+      const initialRevision = source?.turn.revision
+      const format = (space: number, tokens: ContextSize | null, limits: string, model: string) => {
+        const base = renderActivity('', [], false, tokens, runtime, model)
         return limits && base.length + 1 + limits.length <= space ? base + '\n' + limits : base
       }
-      const summary = format(budget, initialTokens, initialLimits)
+      const summary = format(budget, initialTokens, initialLimits, initialModel)
       if (!inbound || (initialTokens && initialLimits)) return { summary }
 
       // The receipt and token_count can arrive in either order. Keep the
@@ -2953,6 +3037,9 @@ async function watchPeerTurn(
       const generation = inboundGeneration
       const attach = (receipt: ChunkReceipt) => {
         // Late edits have independent state per Telegram chunk.
+        let model = initialModel
+        let bound = initialTokens || initialLimits || initialModel ? source : undefined
+        let revision = bound ? initialRevision : undefined
         let tokens = initialTokens
         let limits = initialLimits
         const { id, text, entities } = receipt
@@ -2964,13 +3051,19 @@ async function watchPeerTurn(
         const refresh = () => {
           if ((done && generation !== inboundGeneration) || busy || maintenance || reader?.silent() || rt !== runtime) return
           const current = reader?.remaining
-          if (!current || (source && source !== current && source.context !== null)) return
+          if (!current || (bound && (current !== bound || revision !== current.turn.revision))) return
+          if (!bound && (current.model || current.context || current.render(Date.now()))) {
+            bound = current
+            revision = current.turn.revision
+          }
+          const nextModel = model || current.model
           const nextTokens = tokens ?? current.context
           const nextLimits = limits && tokens === nextTokens ? limits : current.render(Date.now())
-          if (tokens === nextTokens && limits === nextLimits) return
+          if (tokens === nextTokens && limits === nextLimits && model === nextModel) return
+          model = nextModel
           tokens = nextTokens
           limits = nextLimits
-          const updated = body + '\n\n' + format(MAX_TELEGRAM_TEXT - body.length - 2, tokens, limits)
+          const updated = body + '\n\n' + format(MAX_TELEGRAM_TEXT - body.length - 2, tokens, limits, model)
           if (updated.length > MAX_TELEGRAM_TEXT) {
             pending.delete(refresh)
             return
@@ -3010,7 +3103,7 @@ async function watchPeerTurn(
       if (statusMessageId === null) return
       const runtime = anchorTurnRuntime(startDefault, currentDefaultRuntime(target), deliveredRt)
       const tokens = rt === runtime ? reader?.contextTokens(true) : null
-      const text = renderActivity('', [], false, tokens, runtime)
+      const text = renderActivity('', [], false, tokens, runtime, rt === runtime ? reader?.model() : '')
       await journal.save(statusMessageId, text)
       if (now < throttledUntil) await sleep(throttledUntil - now)
       await journal.edit(statusMessageId, text)
@@ -4939,7 +5032,7 @@ async function sendOutboundToTelegram(ctx: RuntimeContext, envelope: IapEnvelope
   }
   // If already splitting, allow late metrics to fit on full chunks too.
   const summary = footer?.summary ?? ''
-  const reserve = footer?.attach && formatted.text.length + summary.length + 2 > MAX_TELEGRAM_TEXT ? 128 : 0
+  const reserve = footer?.attach && formatted.text.length + summary.length + 2 > MAX_TELEGRAM_TEXT ? 192 : 0
   const chunks = signedChunks(formatted, summary, MAX_TELEGRAM_TEXT - reserve)
   logOutbound('envelope.format', {
     from: envelope.fromPersonality,

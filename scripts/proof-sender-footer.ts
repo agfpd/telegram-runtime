@@ -1,4 +1,4 @@
-// bun scripts/proof-sender-footer.ts [path-to-0.31.15]
+// bun scripts/proof-sender-footer.ts [path-to-0.31.16]
 // Real CLI stdin, no Telegram updates, network, credentials, models or daemon.
 import assert from 'node:assert/strict'
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -54,7 +54,8 @@ async function run(name: string, id: string, intelligence: string, before = fals
         const row = JSON.parse(lines[count++])
         assert.equal(row.chat_id, id)
         assert.deepEqual(row.entities, [{ type: 'bold', offset: 0, length: body.length }])
-        assert.equal(row.text, before || intelligence !== 'natural' ? body : body + '\n\n' + signature)
+        assert.equal(row.text, intelligence !== 'natural' ? body : body + '\n\n' + signature)
+        if (body === 'First') console.log(row.text)
         return
       }
       assert(Date.now() < end, readFileSync(path('log'), 'utf8'))
@@ -67,18 +68,21 @@ async function run(name: string, id: string, intelligence: string, before = fals
     const date = new Date(reset * 1000).toISOString()
     const limits = '\n7d 25% ↻ ' + date.slice(8,10) + '.' + date.slice(5,7) + ' 09:00'
     const rollout = '.codex/sessions/rollout-1.jsonl'
-    const usage = (input_tokens: number, delta = 0) => JSON.stringify({ type: 'event_msg', timestamp: stamp(delta),
-      payload: { type: 'token_count', info: { last_token_usage: { input_tokens } },
+    const usage = (input_tokens: number, delta = 0, model_context_window?: number) => JSON.stringify({ type: 'event_msg', timestamp: stamp(delta),
+      payload: { type: 'token_count', info: { model_context_window, last_token_usage: { input_tokens } },
         rate_limits: { limit_id: 'codex', primary: { used_percent: 75, window_minutes: 10080, resets_at: reset } } } }) + '\n'
     const header = (personality: string) => JSON.stringify({type:'session_meta', payload:{cwd:source.cwd,
       source:'cli',model_provider:'openai',base_instructions:{text:'---\npersonality: "' + personality + '"\n---'}}})+'\n'
     const input = JSON.stringify({ type:'response_item', payload:{ role:'user', type:'message', content:[
       {type:'input_text',text:'<iap from="worker" runtime="codex"><msg>done</msg></iap>'}]}})+'\n'
-    put(rollout, header('sender') + input + usage(161483))
+    const turn = (turn_id: string, model: string, effort?: string) =>
+      JSON.stringify({ type: 'event_msg', timestamp: stamp(), payload: { type: 'task_started', turn_id } }) + '\n' +
+      JSON.stringify({ type: 'turn_context', timestamp: stamp(), payload: { turn_id, model, effort, cwd: source.cwd } }) + '\n'
+    put(rollout, header('sender') + turn('a', 'sample-6.3', 'medium') + input + usage(215970, 0, 258400))
     put('.codex/sessions/rollout-other.jsonl', header('other') + usage(999999))
-    await send('codex','First','Codex · 161,483 tokens' + limits)
-    appendFileSync(path(rollout), usage(162044))
-    await send('codex','Second','Codex · 162,044 tokens' + limits)
+    await send('codex','First',(before ? 'Codex · 215,970 tokens' : 'Codex · 216k/258k · sample-6.3 · medium') + limits)
+    appendFileSync(path(rollout), turn('b', 'other-2') + usage(162044))
+    await send('codex','Second',(before ? 'Codex · 162,044 tokens' : 'Codex · 162k · other-2') + limits)
     put(rollout, header('sender') + usage(123, -61000) + usage(456, 60000))
     await send('codex','Stale','Codex')
     put(rollout, header('sender') + usage(123))
@@ -86,15 +90,15 @@ async function run(name: string, id: string, intelligence: string, before = fals
     await send('codex','Ambiguous','Codex')
     const project = source.cwd.replace(/[^a-zA-Z0-9]/g, '-')
     put('.claude/projects/' + project + '/active.jsonl', JSON.stringify({type:'assistant', cwd:source.cwd,
-      sessionId:'active',timestamp:stamp(),message:{usage:{input_tokens:42,cache_read_input_tokens:1000}}})+'\n')
-    await send('claude','Switch','Claude Code · 1,042 tokens')
+      sessionId:'active',timestamp:stamp(),message:{model:"sample-claude",usage:{input_tokens:42,cache_read_input_tokens:1000}}})+'\n')
+    await send('claude','Switch',before ? 'Claude Code · 1,042 tokens' : 'Claude Code · 1k · sample-claude')
     const state = { identity:'opencode-sender', launchID:'launch', sessionID:'ses_main', cwd:source.cwd }
     put('iap/state/opencode/sender/state.json', state)
     put('iap/state/opencode/sender/events.jsonl', JSON.stringify({...state,schema:1,seq:1,time:Date.now(),
-      type:'message.updated',properties:{info:{role:'assistant',tokens:{input:100,cache:{read:200}}}}})+'\n')
-    await send('opencode','Journal','OpenCode · 300 tokens')
+      type:'message.updated',properties:{info:{role:'assistant',modelID:'example/oc',tokens:{input:100,cache:{read:200}}}}})+'\n')
+    await send('opencode','Journal',before ? 'OpenCode · 300 tokens' : 'OpenCode · 0k · example/oc')
     assert.equal(readFileSync(path('messages'),'utf8').trim().split('\n').length, count)
-    console.log(before ? '0.31.15 unsigned' : 'candidate', name, intelligence, id, count, 'OK')
+    console.log(before ? '0.31.16' : 'candidate', name, intelligence, id, count, 'OK')
   } finally {
     proc.kill('SIGKILL')
     await proc.exited
