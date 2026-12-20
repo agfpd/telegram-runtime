@@ -1,6 +1,7 @@
 {
   "name": "@agfpd/telegram-runtime",
-  "version": "0.31.21",
+  "version": "0.31.22",
+  "iapeerCompatibility": "telegram-submission-v2",
   "description": "Telegram runtime-router for IAP peers.",
   "repository": {
     "type": "git",

@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Granular history begins at the initial public release (0.16.5); earlier work
 predates the public repository.
 
+## [0.31.22] - 2026-12-21
+
+- Refresh an optional private JPEG cache for bound Telegram bots in the background, independently of polling. See [Local bot avatars](docs/avatars.md). No submission v2 or profile migration.
+
 ## [0.31.21] - 2026-12-18
 
 - Bound Telegram submission storage to 192 MiB per root. Use coordinated submission v2 admission, terminal release and replay fences. **Offline upgrade required for v1 installations; no fallback to an older writer.** See configuration.
