@@ -5,6 +5,7 @@ import { Submissions, submissionCommand } from './submission.ts'
 import { type ContextSize, promptSize, signature, signatureCaption, signatureSuffix, signedChunks } from './activityFooter.ts'
 import { telegramForward, withTelegramReply } from './telegramReply.ts'
 import { activityFinal } from './activityFinal.ts'
+import { startAvatars } from './avatars.ts'
 import { Bot, Context, GrammyError, HttpError } from 'grammy'
 import { createHash, randomUUID } from 'crypto'
 import {
@@ -5378,11 +5379,13 @@ async function runCommand(): Promise<void> {
   const initialPollers = new Map<string, PollingGeneration<Bot>>()
   const releaseLocks: ReleaseLock[] = []
   let commandsSyncTimer: ReturnType<typeof setInterval> | undefined
+  let stopAvatars: (() => void) | undefined
   let fleetFace: FleetFace | null = null
   let ingress: AssessmentIngress | undefined
   const cleanup = () => {
     ingress?.stop()
     if (commandsSyncTimer) clearInterval(commandsSyncTimer)
+    stopAvatars?.()
     fleetFace?.stop()
     for (const release of releaseLocks.splice(0).reverse()) release()
   }
@@ -5457,6 +5460,10 @@ async function runCommand(): Promise<void> {
   }
   ctx.submissions = await openSubmissions(ctx)
   ctx.submissions?.start()
+  if (process.env.TELEGRAM_AVATARS !== '0') {
+    stopAvatars = startAvatars(iapeerRoot(), credentials,
+      () => new Set(readPeerDirectory(true).byTelegramBot.keys()), runtimeFetch)
+  }
   await Promise.all(
     Array.from(credentials.entries()).map(([key, credential]) =>
       startPolling(ctx, key, credential, initialPollers.get(key)!),
