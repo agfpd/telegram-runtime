@@ -36,11 +36,9 @@ describe('toolLabel — a gesture, not content', () => {
   test('Bash without description falls back to the command verb only', () => {
     expect(toolLabel('Bash', { command: 'git status --porcelain' })).toBe('git')
   })
-  test('Read/Edit/Write reduce to the file basename (no full path leak)', () => {
-    expect(toolLabel('Read', { file_path: '/Users/macmini/Peers/boris/CLAUDE.md' })).toBe(
-      'CLAUDE.md',
-    )
-    expect(toolLabel('Write', { file_path: '/a/b/c.ts' })).toBe('c.ts')
+  test('Read/Edit/Write omit even the file basename', () => {
+    expect(toolLabel('Read', { file_path: '/Users/macmini/Peers/boris/CLAUDE.md' })).toBeUndefined()
+    expect(toolLabel('Write', { file_path: '/a/b/c.ts' })).toBeUndefined()
   })
   test('send_to_peer labels with the target personality', () => {
     expect(toolLabel('mcp__x__send_to_peer', { personality: 'natalya', message: 'secret' })).toBe(
@@ -73,9 +71,9 @@ describe('toolLabel — a gesture, not content', () => {
   test('Task (legacy harness name for the subagent spawn) is still handled', () => {
     expect(toolLabel('Task', { subagent_type: 'Explore', description: 'recon' })).toBe('Explore')
   })
-  test('labels are NOT truncated — full text, only normalized to one line (v0.6)', () => {
+  test('private patterns are omitted; public titles normalize whitespace', () => {
     const long = 'a'.repeat(100)
-    expect(toolLabel('Grep', { pattern: long })).toBe(long) // no clip, no "…"
+    expect(toolLabel('Grep', { pattern: long })).toBeUndefined()
     expect(toolLabel('Bash', { description: 'строка с\nпереносом   и   пробелами' })).toBe(
       'строка с переносом и пробелами',
     )
@@ -98,7 +96,7 @@ describe('claudeLineEvents — tool_use extraction from a JSONL line', () => {
       },
     }
     expect(claudeLineEvents(line)).toEqual([
-      { tool: 'Read', label: 'CLAUDE.md' },
+      { tool: 'Read' },
       { tool: 'Bash', label: 'list' },
     ])
   })
@@ -114,7 +112,7 @@ describe('claudeLineEvents — tool_use extraction from a JSONL line', () => {
   })
   test('no operator predicate → ALL send_to_peer hidden (conservative v0.8.1 default)', () => {
     expect(claudeLineEvents(sendLine('arthur'))).toEqual([
-      { tool: 'Read', label: 'a.ts' },
+      { tool: 'Read' },
       { tool: 'Bash', label: 'list' },
     ])
   })
@@ -122,14 +120,14 @@ describe('claudeLineEvents — tool_use extraction from a JSONL line', () => {
     const isOperator = (p: string) => p === 'arthur'
     // → operator (arthur): send hidden, only Read+Bash
     expect(claudeLineEvents(sendLine('arthur'), isOperator)).toEqual([
-      { tool: 'Read', label: 'a.ts' },
+      { tool: 'Read' },
       { tool: 'Bash', label: 'list' },
     ])
     // → agent (linus): send KEPT as a gesture, labelled with the target
     const events = claudeLineEvents(sendLine('linus'), isOperator)
-    expect(renderActivity('Working', events, true)).toBe('Working…\n▸ Read: a.ts\n▸ send_to_peer → linus\n▸ Bash: list')
+    expect(renderActivity('Working', events, true)).toBe('Working…\n▸ Read\n▸ send_to_peer → linus\n▸ Bash: list')
     expect(events).toEqual([
-      { tool: 'Read', label: 'a.ts' },
+      { tool: 'Read' },
       { tool: 'send_to_peer', label: 'linus' },
       { tool: 'Bash', label: 'list' },
     ])

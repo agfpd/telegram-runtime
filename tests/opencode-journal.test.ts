@@ -18,7 +18,7 @@ describe('createOpencodeJournalParser', () => {
     const p = createOpencodeJournalParser()
     expect(p.events(line(1, 'message.part.updated', tool('prt_1', 'read', 'pending')))).toEqual([])
     expect(p.events(line(2, 'message.part.updated', tool('prt_1', 'read', 'running', { filePath: '/a/b/notes.md' })))).toEqual([
-      { tool: 'read', label: 'notes.md' },
+      { tool: 'read' },
     ])
     expect(p.events(line(3, 'message.part.updated', tool('prt_1', 'read', 'completed', { filePath: '/a/b/notes.md' })))).toEqual([])
     expect(p.events(line(4, 'message.part.updated', tool('prt_1', 'read', 'completed', { filePath: '/a/b/notes.md' })))).toEqual([])

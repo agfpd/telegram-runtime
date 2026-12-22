@@ -28,6 +28,8 @@ Optionally the bridge shows what the agent is doing right now — which tools it
 
 Codex activity uses native tool identifiers. A nested action replaces its generic exec wrapper; standalone exec appears on return. The bridge shows completed commands as e.g. `Ran git status` or `Ran python3`: a safe literal program name, not the command line. Compound commands may show literal topics without claiming every step executed. Other unsafe or unresolved commands retain `CommandExecution`. Peer sends show `iapeer.send_to_peer → peer`; operator replies are hidden.
 
+The stream distinguishes web search, opening a page and finding text, and shows available command and file change types. A tool failure updates the same step. Unknown action formats can appear as `Action` or `Tool`. Search parameters, file paths and result bodies are not captions. Treat tool titles and descriptions as public.
+
 Outside private chats, a completed status is edited in place to one English line, e.g. `Codex · 48k/258k · sample-6 · medium`. Tokens are the most recent observed prompt size, not cumulative spend. Missing metrics are omitted. Pending edits are journaled locally (message ID and summary only); on restart an unfinished status reads `Interrupted`.
 
 All agents use temporary statuses without drafts in private chats. `TELEGRAM_TEMPORARY_PEER` and `TELEGRAM_DRAFT_PEER` are ignored. With Activity enabled in the private chat, a silent ordinary status shows actions until the first successful reply chunk or file. It is deleted separately, never converted to the answer. Later tools cannot reopen it before another inbound. Idle without a reply also clears it. Answers retain normal notification settings.

@@ -61,7 +61,7 @@ import {
 } from './approvalCard.ts'
 import { NotifierCards, isInfrastructure, incidentOf, renderIncident } from './notifierCard.ts'
 import { buildNoticeText } from './noticeCard.ts'
-import { commandHint, completedActions, computerAction, nativeId, type Gesture } from './codexActivity.ts'
+import { commandHint, completedActions, external, externalAction, failed, markFailed, publicTitle, computerAction, nativeId, type Gesture } from './codexActivity.ts'
 import { isSessionTransitionCommand } from './sessionTransitionGesture.ts'
 import { entitiesDelivered, formatOutbound, plainFallback, type Formatted, type OutEntity } from './outboundFormat.ts'
 // NAME_RE / RUNTIME / IAPEER_DIR / PEER_PROFILE_FILE are the shared ecosystem
@@ -1892,50 +1892,21 @@ function hideSendGesture(
   return !target || isOperator(target)
 }
 
-// Normalize a label to a single line (newlines/runs of whitespace → one space).
-// NO length truncation (v0.6): the operator wanted the full label text — it all
-// collapses to "✓ N шагов" at turn end anyway, so clipping mid-turn just hides
-// substance. The only length guard is at the whole-message level in
-// renderActivity (Telegram's 4096 cap), not per-label.
-function oneLine(value: string): string {
-  return value.replace(/\s+/g, ' ').trim()
-}
-
-// A gesture, NOT content: a non-private hint (filename / peer name / the agent's
-// own description). Never the full file body or large argument blobs — those can
-// be big and private (design constraint). For Bash we use the agent's own
-// description (a deliberate, safe summary), falling back to the command verb only.
-// For Skill we surface the skill name (NOT its `args`, which carry the full task
-// text and are private). For the subagent spawn (Agent — the live tool name in
-// claude transcripts; older harnesses named it Task) we surface the subagent type
-// or the agent's own short description, NEVER the prompt (large, private). v0.7.
+// Public descriptions and protocol names only. In particular neither
+// search parameters nor path components are public activity captions.
 export function toolLabel(name: string, input: unknown): string | undefined {
-  if (!input || typeof input !== 'object') return undefined
-  const inp = input as Record<string, unknown>
-  const short = shortToolName(name)
-  const str = (v: unknown): string | undefined => (typeof v === 'string' && v ? v : undefined)
-  if (short === 'Bash') {
-    const desc = str(inp.description)
-    if (desc) return oneLine(desc)
-    const cmd = str(inp.command)
-    if (cmd) return oneLine(cmd.trim().split(/\s+/)[0] ?? '')
-    return undefined
+  if (!input || typeof input !== 'object') return
+  const i = input as Record<string, unknown>
+  const tool = shortToolName(name).toLowerCase()
+  if (tool === 'bash') return publicTitle(i.description) ??
+    (typeof i.command === 'string' ? commandHint(i.command) : undefined)
+  if (tool === 'send_to_peer') return nativeId(i.personality) ? i.personality : undefined
+  if (tool === 'skill') {
+    const id = i.skill ?? i.name
+    return typeof id === 'string' && id.length <= 64 && id.split(':').every(nativeId) ? id : undefined
   }
-  if (short === 'Read' || short === 'Edit' || short === 'Write' || short === 'NotebookEdit') {
-    const fp = str(inp.file_path) ?? str(inp.notebook_path)
-    return fp ? oneLine(basename(fp)) : undefined
-  }
-  if (short === 'send_to_peer') return str(inp.personality)
-  if (short === 'Skill') {
-    const skill = str(inp.skill) ?? str(inp.name)
-    return skill ? oneLine(skill) : undefined
-  }
-  if (short === 'Task' || short === 'Agent') {
-    const sub = str(inp.subagent_type) ?? str(inp.description)
-    return sub ? oneLine(sub) : undefined
-  }
-  const generic = str(inp.query) ?? str(inp.pattern) ?? str(inp.description)
-  return generic ? oneLine(generic) : undefined
+  if (tool === 'task' || tool === 'agent')
+    return nativeId(i.subagent_type) ? i.subagent_type : publicTitle(i.description)
 }
 
 // Extract tool-call gestures from one parsed Claude transcript line. Skips
@@ -1947,21 +1918,40 @@ export function claudeLineEvents(
   obj: unknown,
   isOperator?: (personality: string) => boolean,
 ): ToolEvent[] {
-  const o = obj as Record<string, any> | null
-  if (!o || o.type !== 'assistant' || o.isSidechain) return []
-  const content = o.message?.content
-  if (!Array.isArray(content)) return []
-  const out: ToolEvent[] = []
-  for (const c of content) {
-    if (c && c.type === 'tool_use' && typeof c.name === 'string') {
+  return claudeParser()(obj, isOperator)
+}
+
+// Results amend only an already visible public gesture in this reader.
+// Server-side tools may return results in the assistant block itself.
+export function claudeParser(edited = () => {}) {
+  const calls = new Map<string, Gesture>()
+  return (obj: unknown, operator?: (peer: string) => boolean) => {
+    const row = obj as Record<string, any> | null
+    const blocks = row?.message?.content
+    if (!row || row.isSidechain || !['assistant', 'user'].includes(row.type) || !Array.isArray(blocks)) return []
+    const events: Gesture[] = []
+    for (const c of blocks) {
+      if (!external(c?.type)) continue
+      if (c.is_error === true && /^(?:.+_)?tool_result$/.test(c.type)) {
+        const prior = calls.get(c.tool_use_id)
+        if (prior) { markFailed(prior); edited() }
+        continue
+      }
+      if (row.type !== 'assistant' || !/^(?:.+_)?tool_use$/.test(c.type) || typeof c.name !== 'string') continue
+      const id = typeof c.id === 'string' && c.id
+      if (id && calls.has(id)) continue
       const target = typeof c.input?.personality === 'string' ? c.input.personality : undefined
-      if (hideSendGesture(c.name, target, isOperator)) continue // operator-bound send (v0.8.1/.2)
+      if (hideSendGesture(c.name, target, operator)) continue
       if (c.name === 'Bash' && isSessionTransitionCommand(c.input?.command)) continue
+      const short = shortToolName(c.name)
+      const tool = nativeId(short) ? short : 'Tool'
       const label = toolLabel(c.name, c.input)
-      out.push(label ? { tool: shortToolName(c.name), label } : { tool: shortToolName(c.name) })
+      const event = label ? { tool, label } : { tool }
+      if (id) calls.set(id, event)
+      events.push(event)
     }
+    return events
   }
-  return out
 }
 
 // Current context occupancy in tokens for the completion line (v0.8): the prompt
@@ -2024,8 +2014,8 @@ export function codexLineEvents(
     }
     const label = codexCallLabel(p.name, p.arguments)
     if (label === null) return []
-    const tool = shortToolName(p.name)
-    if (!nativeId(tool)) return []
+    const tool = p.namespace === 'clock' && p.name === 'sleep' ? 'clock.sleep' : shortToolName(p.name)
+    if (tool !== 'clock.sleep' && !nativeId(tool)) return []
     return [label ? { tool, label } : { tool }]
   }
   if ((t === 'custom_tool_call' || t === 'local_shell_call') && typeof p.name === 'string') {
@@ -2035,20 +2025,22 @@ export function codexLineEvents(
   }
   if (t === 'local_shell_call') return [{ tool: 'shell' }]
   if (t === 'tool_search_call') return [{ tool: 'tool_search' }]
-  if (t === 'image_generation_call') return [{ tool: 'image_generation' }]
+  if (t === 'image_generation_call') return [externalAction(p, 'image_generation')]
+  if (external(t) && t.endsWith('_call')) return [externalAction(p, t)]
   return []
 }
 
-export function codexActivityParser(path: string, isOperator?: (peer: string) => boolean) {
+export function codexActivityParser(path: string, isOperator?: (peer: string) => boolean, edited = () => {}) {
   // Nested exec-* completions carry a thread and turn, but no parent
   // call_id. Defer the wrapper until its output. If calls overlap, prefer
   // omitting ambiguous wrappers over duplicating a real nested action.
   const wrappers = new Set<string>()
-  const completed = completedActions(path, () => wrappers.clear(), isOperator)
+  const direct = new Map<string, Gesture>()
+  const completed = completedActions(path, () => wrappers.clear(), direct, edited, isOperator)
   return (row: any): ToolEvent[] => {
     const p = row?.payload
     if (row?.type === 'event_msg') {
-      if (p?.type === 'task_started' || p?.type === 'task_complete' || p?.type === 'turn_aborted') wrappers.clear()
+      if (p?.type === 'task_started' || p?.type === 'task_complete' || p?.type === 'turn_aborted') { wrappers.clear(); direct.clear() }
       return completed(row)
     }
     if (row?.type === 'response_item' && typeof p?.call_id === 'string' && p.call_id && p.call_id.length <= 160) {
@@ -2056,9 +2048,26 @@ export function codexActivityParser(path: string, isOperator?: (peer: string) =>
         wrappers.add(p.call_id)
         return []
       }
-      if (p.type === 'custom_tool_call_output' && wrappers.delete(p.call_id)) return [{ tool: 'exec', detail: true }]
+      const error = failed(p) || (p.type === 'custom_tool_call_output' &&
+        typeof p.output === 'string' && p.output.startsWith('Script failed\n'))
+      if (p.type === 'custom_tool_call_output' && wrappers.delete(p.call_id))
+        return [{ tool: 'exec', detail: true, ...(error ? { label: 'failed' } : {}) }]
+      const prior = direct.get(p.call_id)
+      if (prior && error && external(p.type) && p.type.endsWith('_call_output')) {
+        markFailed(prior)
+        edited()
+      }
     }
-    return codexLineEvents(row, isOperator)
+    const events = codexLineEvents(row, isOperator)
+    if (events[0]) {
+      if (failed(p)) markFailed(events[0])
+      const id = p.call_id ?? p.id
+      if (typeof id === 'string' && id && id.length <= 160) {
+        if (direct.has(id)) return []
+        direct.set(id, events[0])
+      }
+    }
+    return events
   }
 }
 
@@ -2145,7 +2154,7 @@ export function skipStatusFlush(
 // feature — they show the substance of each call (see toolLabel) — so they are
 // preserved, never stripped wholesale.
 function gestureLine(e: ToolEvent): string {
-  if (e.detail && e.tool === 'Ran' && e.label) return 'Ran ' + e.label
+  if (e.tool === 'Ran' && e.label) return 'Ran ' + e.label
   // Claude/OpenCode normalize the tool; Codex keeps its qualified receipt.
   if (e.label && (e.tool === 'send_to_peer' || (e.receipt && e.tool === 'iapeer.send_to_peer')))
     return e.tool + ' → ' + e.label
@@ -2341,31 +2350,6 @@ export function opencodeMcpClients(target: PeerRecord): string[] {
   }
 }
 
-// A gesture label from a native OpenCode tool input (camelCase filePath, etc.) —
-// same privacy rule as toolLabel: a hint, never file bodies, prompts or args blobs.
-function opencodeToolLabel(tool: string, input: unknown): string | undefined {
-  if (!input || typeof input !== 'object') return undefined
-  const inp = input as Record<string, unknown>
-  const str = (v: unknown): string | undefined => (typeof v === 'string' && v ? v : undefined)
-  if (tool === 'send_to_peer') return str(inp.personality)
-  if (tool === 'task') {
-    const sub = str(inp.subagent_type) ?? str(inp.description)
-    return sub ? oneLine(sub) : undefined
-  }
-  if (tool === 'skill') {
-    const n = str(inp.name)
-    return n ? oneLine(n) : undefined
-  }
-  const fp = str(inp.filePath) ?? str(inp.file_path)
-  if (fp) return oneLine(basename(fp))
-  const desc = str(inp.description)
-  if (desc) return oneLine(desc)
-  const cmd = str(inp.command)
-  if (cmd) return oneLine(cmd.trim().split(/\s+/)[0] ?? '')
-  const generic = str(inp.pattern) ?? str(inp.query)
-  return generic ? oneLine(generic) : undefined
-}
-
 // Stateful journal parser (one per reader): dedup by `seq` (the ABI's replay
 // guard), and UPSERT tool parts by part id — native bootstrap snapshots and the
 // pending→running→completed lifecycle repeat the same part, so a gesture is
@@ -2376,13 +2360,14 @@ function opencodeToolLabel(tool: string, input: unknown): string | undefined {
 export function createOpencodeJournalParser(
   isOperator?: (personality: string) => boolean,
   mcpClients: readonly string[] = [],
+  edited = () => {},
 ): {
   events: (obj: unknown) => ToolEvent[]
   tokens: (obj: unknown) => number | null
   accepted: () => boolean
 } {
   let lastSeq = -Infinity
-  const seen = new Set<string>()
+  const seen = new Map<string, Gesture>()
   let accepted = false
   return {
     accepted: () => accepted,
@@ -2395,20 +2380,30 @@ export function createOpencodeJournalParser(
       accepted = true
       if (o.type !== 'message.part.updated') return []
       const part = o.properties?.part
-      if (!part || part.type !== 'tool' || typeof part.tool !== 'string' || typeof part.id !== 'string') return []
+      if (!external(part?.type) || part.type === 'text' || typeof part.id !== 'string') return []
+      const raw = typeof part.tool === 'string' ? part.tool :
+        typeof part.callID === 'string' && /[-_.](tool|action|invocation)$/.test(part.type) ? part.type : undefined
+      if (!raw || (part.type !== 'tool' && typeof part.callID !== 'string')) return []
       const status = part.state?.status
       if (status === 'pending' || typeof status !== 'string') return []
-      if (seen.has(part.id)) return []
-      seen.add(part.id)
-      const tool = opencodeToolName(part.tool, mcpClients)
+      const previous = seen.get(part.id)
+      if (previous) {
+        if (failed(part.state)) { markFailed(previous); edited() }
+        return []
+      }
+      const short = opencodeToolName(raw, mcpClients)
+      const tool = nativeId(short) ? short : 'Tool'
       const input = part.state?.input
       if (tool === 'send_to_peer') {
         const target = typeof input?.personality === 'string' ? input.personality : undefined
         if (hideSendGesture(tool, target, isOperator)) return []
       }
       if (part.tool === 'bash' && isSessionTransitionCommand(input?.command)) return []
-      const label = opencodeToolLabel(tool, input)
-      return [label ? { tool, label } : { tool }]
+      const label = toolLabel(tool, input)
+      const event = label ? { tool, label } : { tool }
+      if (failed(part.state)) markFailed(event)
+      seen.set(part.id, event)
+      return [event]
     },
     // Called right after events() on the same line: only a seq-accepted line counts.
     tokens(obj: unknown): number | null {
@@ -2801,10 +2796,11 @@ function createTranscriptReader(
   path: string | null,
   inbound?: Inbound,
   initial = false,
+  edited = () => {},
 ): TranscriptReader | null {
   if (!path) return null
-  const oc = rt === 'opencode' ? createOpencodeJournalParser(isOperator, opencodeMcpClients(target)) : null
-  const parse = oc ? oc.events : rt === 'codex' ? codexActivityParser(path, isOperator) : claudeLineEvents
+  const oc = rt === 'opencode' ? createOpencodeJournalParser(isOperator, opencodeMcpClients(target), edited) : null
+  const parse = oc ? oc.events : rt === 'codex' ? codexActivityParser(path, isOperator, edited) : claudeParser(edited)
   const tokensOf = oc ? oc.tokens : rt === 'codex' ? codexContext : claudeContextTokens
   const dir = assessmentDir(iapeerRoot())
   const guard = assessmentEnabled(dir) ? new AssessmentActivity(dir, rt, rt + '-' + target.personality, path) : null
@@ -2968,8 +2964,11 @@ async function watchPeerTurn(
   const observe = activityOn || observeAssessment
   const started = Date.now()
   const window = new ActivityWindow(started)
+  let frame = 0
+  // A late native result can dirty a frame, never open one.
+  const edited = () => { if (frame) frame++ }
   let reader = observe ? createTranscriptReader(target, isOperator, rt, window,
-    activeTranscriptPath(target, rt, window), temporary ? inbound : undefined, true) : null
+    activeTranscriptPath(target, rt, window), temporary ? inbound : undefined, true, edited) : null
   if (activityOn && !reader) {
     logActivity('reader.none', { peer: target.personality, runtime: rt, cwd: target.cwd })
   }
@@ -2980,7 +2979,6 @@ async function watchPeerTurn(
   const events: ToolEvent[] = []
   let statusMessageId: number | null = null
   // Details can update a live status but never reopen a closed one.
-  let frame = 0
   let renderedFrame = -1
   const append = (fresh: ToolEvent[]) => {
     if (!allowSplashOnly && !frame) {
@@ -3134,7 +3132,7 @@ async function watchPeerTurn(
     if (frame === renderedFrame || now < throttledUntil || now - lastEditAt < ACTIVITY_EDIT_INTERVAL_MS) return
     const rendering = frame
     const text = renderActivity(splash, events, true)
-    if (text === lastRendered) return
+    if (text === lastRendered) { renderedFrame = rendering; return }
     try {
       if (statusMessageId === null) {
         const msg = await bot.api.sendMessage(
@@ -3276,7 +3274,7 @@ async function watchPeerTurn(
           const candidate = activeTranscriptPath(target, rt)
           const candidateMtime = candidate ? mtimeMsOrNull(candidate) : null
           if (shouldRebindTranscript(boundPath, boundMtime, candidate, candidateMtime, started)) {
-            const next = createTranscriptReader(target, isOperator, rt, window, candidate, temporary ? inbound : undefined)
+            const next = createTranscriptReader(target, isOperator, rt, window, candidate, temporary ? inbound : undefined, false, edited)
             if (next) {
               reader = next
               rebound = true
