@@ -180,8 +180,20 @@ independently. Only after local terminal commit, including rejections, retry
 --release until confirmed or expired. Expiry elsewhere, conflict or counter
 mismatch stops processing for reconciliation. Never resend disputed work.
 Inspect read-only: `SELECT seq,id,target,phase,failures,released FROM inputs ORDER BY seq DESC LIMIT 20`.
-Delivery means runtime acceptance, not a model reply. Review holds that
-target; rejected and legacy records are not eviction candidates.
+Delivery means runtime acceptance, not a model reply. Since 0.31.24,
+`review` holds only the disputed input. Keep its payload and poll the same ID;
+never replay or release it while disputed. Existing pending and new inputs
+for that target proceed in order; queued and sending still serialize them.
+Update the core first: an older v2 worker may still hold the target. No
+database migration or manual drain. Protected reviews still consume quota.
+Rejected and legacy records are not eviction candidates.
+
+On entry to review the bridge attempts one owner warning (a reply in the
+original private chat); check `submission.warning-sent` or
+`submission.warning-failed`. No repeated alerts on normal polling or restart.
+Only delivered identifies the receiving runtime for typing and activity;
+queued and review may identify a pin or an attempt. Observation remains
+bounded by `TELEGRAM_TYPING_CAP_MS`.
 
 Isolated checks in a repository with dependencies and baseline history:
 
@@ -189,4 +201,6 @@ Isolated checks in a repository with dependencies and baseline history:
     bun scripts/proof-queue-offset.ts
     bun scripts/proof-queue-update.ts /path/to/iapeer
     bun scripts/proof-submission.ts /path/to/iapeer
+    bun scripts/proof-submission.ts /path/to/iapeer --review
+    bun scripts/proof-review.ts
     bun scripts/proof-submission.ts /path/to/iapeer --before-admission

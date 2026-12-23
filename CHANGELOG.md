@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Granular history begins at the initial public release (0.16.5); earlier work
 predates the public repository.
 
+## [0.31.24] - 2026-12-23
+
+- Keep a disputed submission under review without blocking later messages to that peer, including existing backlog. Requires the matching core scheduling fix for end-to-end progress; no submission v2 migration.
+- Link delivery warnings to the original private message and log Bot API outcomes. Keep typing and activity tracking available for delayed fallback delivery.
+
 ## [0.31.23] - 2026-12-22
 
 - Distinguish web, shell and file operations in compact Telegram activity. Show more native actions across Codex, Claude and OpenCode, update failures in place and omit search parameters and file names from tool labels. No profile or submission v2 migration.

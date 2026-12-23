@@ -13,12 +13,12 @@ export type Input = {
 }
 type Row = {
   seq: number; serial: number | null; id: string; bot: string; target: string; message: string; name: string | null; data: Uint8Array | null
-  phase: string; failures: number
+  phase: string; failures: number; source: string
 }
 type Hooks = {
   log: Log
   watch: (bot: string, target: string, message: string, runtime: Promise<string | undefined>) => void
-  warn: (bot: string, id: string, phase: string) => void
+  warn: (bot: string, id: string, phase: string, source?: string) => void
 }
 
 export function submissionCommand(bin: string, cwd: string, env: NodeJS.ProcessEnv): Command {
@@ -198,13 +198,15 @@ export class Submissions {
 
   // Admission is strictly serial. Status and release can always run, even
   // while that serial is backing off on a full or unreachable core.
+  // Review has already consumed its serial. Skip it ONLY for target
+  // ordering; it retains its payload and status polling, never early release.
   private pick(lane: Lane, now: number, state: Control) {
     const filter = lane === 'release' ? `phase IN (${terminal})`
       : lane === 'status' ? "phase IN ('queued','sending','review')"
       : state.issued !== state.accepted ? "serial=(SELECT issued FROM control)"
       : `serial IS NULL AND NOT EXISTS (SELECT 1 FROM jobs older WHERE older.released=0
-           AND older.target=j.target AND older.seq<j.seq AND older.phase NOT IN (${terminal}))`
-    return this.db.query<Row,[number]>(`SELECT j.seq,serial,id,bot,target,phase,failures,p.message,p.name,
+           AND older.target=j.target AND older.seq<j.seq AND older.phase NOT IN (${terminal},'review'))`
+    return this.db.query<Row,[number]>(`SELECT j.seq,serial,id,bot,target,phase,failures,source,p.message,p.name,
         CASE WHEN phase='pending' THEN p.data END AS data
       FROM jobs j LEFT JOIN payload p ON p.seq=j.seq
       WHERE j.released=0 AND due<=? AND ${filter} ORDER BY due,j.seq LIMIT 1`).get(now)
@@ -304,11 +306,13 @@ export class Submissions {
     }
     if ((!release && next !== phase && ['review','cancelled','rejected'].includes(next)) ||
         (status === 'capacity' && failures === 1) || failures === 5)
-      this.hooks.warn(bot,id,retry ? status : next)
+      this.hooks.warn(bot,id,retry ? status : next,row.source)
   }
 
   private block(row: Row, id: string, reason: string) {
     this.db.query('UPDATE control SET blocked=?').run(reason)
+    for (const finish of this.active.values()) finish()
+    this.active.clear()
     this.hooks.log('submission.blocked', { reason, seq: row.seq })
     this.hooks.warn(row.bot,id,'blocked')
   }

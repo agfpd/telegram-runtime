@@ -8,6 +8,7 @@ import { Database } from 'bun:sqlite'
 
 assert(process.argv[2], 'pass the core source root')
 const before = process.argv.includes('--before-admission')
+const review = process.argv.includes('--review')
 const core = resolve(process.argv[2])
 const bin = join(core, 'bin/iapeer')
 const { SubmissionStore } = await import(join(core, 'src/daemon/submissionStore.ts'))
@@ -18,8 +19,8 @@ const put = (file: string, body: unknown, mode = 0o600) => {
   mkdirSync(dirname(path(file)), { recursive: true })
   writeFileSync(path(file), typeof body === 'string' ? body : JSON.stringify(body), { mode })
 }
-const until = async (label: string, check: () => boolean) => {
-  const end = Date.now() + 15000
+const until = async (label: string, check: () => boolean, timeout = 15000) => {
+  const end = Date.now() + timeout
   while (!check()) {
     if (Date.now() >= end) throw Error(label)
     await Bun.sleep(20)
@@ -42,6 +43,7 @@ const peer = { personality: 'agent', cwd: path('agent'), runtime: 'codex', runti
 for (const p of [owner, peer]) put(p.personality + '/.iapeer/peer-profile.json', { ...p, default_runtime: p.runtime })
 put('iap/peers-profiles.json', { version: 2, peers: [owner, peer] })
 put('iap/runtimes/telegram/bots/proof_bot/.env', 'TELEGRAM_BOT_TOKEN=7:fixture\n')
+if (review) put('agent/hide-A', '1')
 put('mock', '#!/bin/sh\nexec "' + process.execPath + '" "$HOME/fixture.mjs" "$@"\n', 0o700)
 put('fixture.mjs', String.raw`
 import fs from 'node:fs'
@@ -68,6 +70,7 @@ process.stdin.on('data',b=>{
  const text=buffer.slice(6,-7);buffer=''
  const turn=/probe-([A-Z])/.exec(text)[1]
  log('paste+CR:'+turn)
+ if(turn==='A' && fs.existsSync('hide-A'))return
  const event=(type,extra={})=>row('event_msg',{type,turn_id:turn,...extra})
  event('task_started')
  row('turn_context',{turn_id:turn,model:'sample-'+turn,effort:turn==='B'?'medium':'low'})
@@ -182,29 +185,42 @@ try {
   start(4)
   const db = new Database(path('iap/state/telegram/owner/submissions/queue.sqlite'), { readonly: true })
   const rows = () => db.query<{id:string;phase:string}, []>('SELECT id,phase FROM inputs ORDER BY seq').all()
-  await until('two actual native inputs', () => history().length >= 2)
-  await until('native activity', () => read('outbound').includes('ACTION_B'))
-  const stdin = bridge!.stdin as Bun.FileSink
-  stdin.write('<iap from="agent" runtime="codex"><msg>Answer</msg></iap>\n')
-  await stdin.flush()
-  await until('footer for matching input', () => read('outbound').includes('48k/272k'))
-  assert(read('outbound').includes('Answer\\n────────\\nCodex · sample-B · medium\\n48k/272k'))
-  await until('receipts', () => rows().filter(r => r.phase === 'delivered').length === 2)
-  await until('both released after lost release ACK', () => !!read('released') &&
-    db.query('SELECT id FROM inputs WHERE released=1').all().length === 2)
-  assert.equal(rows().length, 2)
-  assert.equal(rows()[0].id, read('id').trim())
-  assert.equal(read('cli').match(/^submit /gm)?.length, before ? 3 : 2)
-  assert.deepEqual(history().map(t => t.match(/probe-[AB]/)?.[0]), ['probe-A', 'probe-B'])
-  const first = history()[0]
-  for (const fragment of ['quote','@example','from="owner"','runtime="telegram"','intelligence="natural"'])
-    assert(first.includes(fragment), first)
-  const file = first.match(/\/[^\s<>"]+\.bin/)?.[0]
-  assert(file && file.startsWith(home + '/'), first)
-  assert.equal(readFileSync(file, 'utf8'), 'attachment-bytes')
-  assert(!/^send /m.test(read('cli')))
-  assert(read('typing'))
-  console.log(before ? 'before admission' : 'after admission', 'PASS: two native inputs A,B; attachment bytes, Reply, forward, owner identity, typing, activity and footer; offsets 41→43', rows())
+  if (review) {
+    await until('missing receipt then B', () => history().length >= 1, 40000)
+    await until('review and released B', () => rows()[0]?.phase === 'review' &&
+      rows()[1]?.phase === 'delivered' && !!db.query("SELECT 1 FROM inputs WHERE released=1 AND phase='delivered'").get())
+    assert.deepEqual(read('agent/events').match(/paste\+CR:./g), ['paste+CR:A','paste+CR:B'])
+    assert.deepEqual(history().map(t => t.match(/probe-[AB]/)?.[0]), ['probe-B'])
+    assert.equal(rows()[0].id, read('id').trim())
+    assert.equal(db.query('SELECT id FROM inputs WHERE released=0').all().length, 1)
+    assert.equal(read('outbound').split('review: ' + rows()[0].id).length, 2)
+    assert(read('typing') && read('outbound').includes('ACTION_B'))
+    console.log('PASS: A review retained, one warning, B delivered and released, typing + activity')
+  } else {
+    await until('two actual native inputs', () => history().length >= 2)
+    await until('native activity', () => read('outbound').includes('ACTION_B'))
+    const stdin = bridge!.stdin as Bun.FileSink
+    stdin.write('<iap from="agent" runtime="codex"><msg>Answer</msg></iap>\n')
+    await stdin.flush()
+    await until('footer for matching input', () => read('outbound').includes('48k/272k'))
+    assert(read('outbound').includes('Answer\\n────────\\nCodex · sample-B · medium\\n48k/272k'))
+    await until('receipts', () => rows().filter(r => r.phase === 'delivered').length === 2)
+    await until('both released after lost release ACK', () => !!read('released') &&
+      db.query('SELECT id FROM inputs WHERE released=1').all().length === 2)
+    assert.equal(rows().length, 2)
+    assert.equal(rows()[0].id, read('id').trim())
+    assert.equal(read('cli').match(/^submit /gm)?.length, before ? 3 : 2)
+    assert.deepEqual(history().map(t => t.match(/probe-[AB]/)?.[0]), ['probe-A', 'probe-B'])
+    const first = history()[0]
+    for (const fragment of ['quote','@example','from="owner"','runtime="telegram"','intelligence="natural"'])
+      assert(first.includes(fragment), first)
+    const file = first.match(/\/[^\s<>"]+\.bin/)?.[0]
+    assert(file && file.startsWith(home + '/'), first)
+    assert.equal(readFileSync(file, 'utf8'), 'attachment-bytes')
+    assert(!/^send /m.test(read('cli')))
+    assert(read('typing'))
+    console.log(before ? 'before admission' : 'after admission', 'PASS: two native inputs A,B; attachment bytes, Reply, forward, owner identity, typing, activity and footer; offsets 41→43', rows())
+  }
   db.close()
   passed = true
 } finally {

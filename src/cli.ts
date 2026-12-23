@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import { CodexTurn, modelLabel } from './turnModel.ts'
-import { Capacity, ExpiredSource, hostPages, lockBudget, MEDIA_MAX, Oversized } from './queueStorage.ts'
+import { Capacity, ExpiredSource, hostPages, lockBudget, MEDIA_MAX, Oversized, sourceKey } from './queueStorage.ts'
 import { Submissions, submissionCommand } from './submission.ts'
 import { type ContextSize, promptSize, signature, signatureCaption, signatureSuffix, signedChunks } from './activityFooter.ts'
 import { telegramForward, withTelegramReply } from './telegramReply.ts'
@@ -2935,6 +2935,7 @@ async function watchPeerTurn(
   isOperator?: (personality: string) => boolean,
   delivery?: Promise<string | undefined>,
   inbound?: Inbound,
+  durable = false,
 ): Promise<void> {
   const typingOn = process.env.TELEGRAM_TYPING !== '0'
   const activityOn = activityEnabledForPeer(target)
@@ -2956,6 +2957,9 @@ async function watchPeerTurn(
   void delivery?.then(r => {
     awaitingDelivery = false
     deliveredRt = r
+    // A review/cancellation is not a handoff to another runtime. Retire
+    // only this watcher, never a later message's replacement.
+    if (durable && temporary && !r) retire()
   })
   let rt = anchorTurnRuntime(startDefault, undefined, undefined)
   // A real inbound starts the only watcher. Even with Activity off we
@@ -3245,8 +3249,6 @@ async function watchPeerTurn(
       // (age null) reads as idle, exactly as the old null pane did.
       // OpenCode: busy/idle is the core's state.json status, NOT the pane-log mtime
       // (docs/20 «Observability ABI»); claude/codex keep the pane-log contract.
-      const age = rt === 'opencode' ? null : paneLogAgeMs(target, rt)
-      const busy = rt === 'opencode' ? opencodeBusy(target) === true : age !== null && age < PANELOG_BUSY_MS
       // Re-anchor: the delivery answer arrived, or an explicit default switch
       // happened mid-turn (see anchorTurnRuntime).
       {
@@ -3297,8 +3299,16 @@ async function watchPeerTurn(
           append(fresh)
         }
       }
+      // Use the corrected anchor on this very tick, including typing-only
+      // turns: the failed endpoint may already be idle.
+      const age = rt === 'opencode' ? null : paneLogAgeMs(target, rt)
+      const busy = rt === 'opencode' ? opencodeBusy(target) === true : age !== null && age < PANELOG_BUSY_MS
       if (busy || Date.now() - started < TYPING_MIN_MS) {
         if (typingOn && !answered && !fenced && !reader?.silent()) await bot.api.sendChatAction(chatId, 'typing').catch(() => {})
+      } else if (durable && awaitingDelivery) {
+        // A queued fallback can outlive the one-shot send timeout. Wait
+        // silently for the receipt, still bounded by TYPING_CAP_MS.
+        continue
       } else if (!observe || (!rebound && (!awaitingDelivery || Date.now() - started >= IAP_SEND_TIMEOUT_MS))) {
         // A slow wake may outlast the startup grace. Let the activity loop
         // consume a late bind before collapse, without sending extra typing.
@@ -5347,17 +5357,26 @@ async function openSubmissions(ctx: RuntimeContext) {
         if (!bot || !target || directory.byTelegramBot.get(key)?.personality !== peer) return
         void watchPeerTurn(bot, ctx.ownerUserId, target,
           p => p === ctx.owner.personality || directory.byPersonality.get(p)?.intelligence === 'natural',
-          delivered, { owner: ctx.owner.personality, text })
+          delivered, { owner: ctx.owner.personality, text }, true)
       },
-      warn(key, id, phase) {
+      warn(key, id, phase, source) {
         const verdict = phase === 'unknown' ? 'Статус доставки неизвестен, проверяю автоматически.'
           : phase === 'capacity' ? 'Очередь ядра заполнена, отправку повторю автоматически.'
           : phase === 'blocked' ? 'Очередь остановлена: требуется сверка с ядром.'
           : phase === 'cancelled' ? 'Доставка отменена оператором.'
           : phase === 'rejected' ? 'Ядро не приняло сообщение.'
+          : phase === 'review' ? 'Доставка не подтверждена. Нужна проверка оператора. Не повторяйте это сообщение. Новые можно отправлять.'
           : 'Доставка требует проверки оператором.'
-        void ctx.bots.get(key)?.api.sendMessage(ctx.ownerUserId,
-          `${verdict} Не отправляйте повторно. ${phase}: ${id}`).catch(() => {})
+        const bot = ctx.bots.get(key)
+        const failed = () => logInbound('submission.warning-failed', { bot: key, id, phase })
+        if (!bot) return failed()
+        const reply = source && sourceKey(source)
+        const options = reply && reply.scope.split(':')[1] === ctx.ownerUserId
+          ? { reply_parameters: { message_id: reply.messageId, allow_sending_without_reply: true } } : {}
+        const text = phase === 'review' ? verdict : verdict + ' Не отправляйте повторно.'
+        void bot.api.sendMessage(ctx.ownerUserId,
+          `${text} ${phase}: ${id}`, options, AbortSignal.timeout(OUTBOUND_SEND_TIMEOUT_MS))
+          .then(() => logInbound('submission.warning-sent', { bot: key, id, phase }), failed)
       },
     }, hostPages(dir))
 }

@@ -24,12 +24,12 @@ const probe = (maxAccepted = 0, storeId = store) => ({
   code: 0, stdout: JSON.stringify({ version: 2, ready: true, maxAccepted, storeId }),
 })
 type Cmd = Parameters<typeof Submissions.open>[2]
-async function open(path: string, cmd: Cmd, max = 0, observer: Parameters<typeof Submissions.open>[3] = hooks) {
+async function open(path: string, cmd: Cmd, max = 0, observer: Parameters<typeof Submissions.open>[3] = hooks, pages = 256) {
   return (await Submissions.open(path, '2', async args => {
     if (args[1] === '--protocol') return probe(max)
     expect(args.slice(-2)).toEqual(['--store-id', store])
     return cmd(args)
-  }, observer, 256))!
+  }, observer, pages))!
 }
 function snapshot(path: string) {
   const db = new Database(join(path,'queue.sqlite'), { readonly: true })
@@ -99,7 +99,7 @@ test('lost before admission: same UUID, text, filename and bytes after restart; 
   q.close()
 })
 
-test('review blocks only the same target; capacity does not starve status or release', async () => {
+test('review allows the same target; capacity does not starve status or release', async () => {
   const calls: string[] = [], path = dir()
   let first = '', full = true
   const q = await open(path, async args => {
@@ -116,10 +116,68 @@ test('review blocks only the same target; capacity does not starve status or rel
   q.save({ ...input, source: '8:42:11', target: 'other' })
   await q.tick()
   await q.tick()
-  expect(calls).toEqual(['agent','other'])
+  expect(calls).toEqual(['agent','agent'])
   await advance(q,12)
-  expect(calls.at(-1)).toBe('agent')
+  expect(calls).toEqual(['agent','agent','agent','other'])
   expect(snapshot(path).map(r=>[r.phase,r.released])).toEqual([['cancelled',1],['delivered',1],['delivered',1]])
+  q.close()
+})
+
+test('restart drains six pending and fresh input past review, without overtaking queued/sending', async () => {
+  const path = dir(), admitted: string[] = [], released: string[] = [], warnings: string[] = []
+  const receipts: (string | undefined)[] = []
+  let checks = 0, resolveReview = false, outstanding = '', step = 0, overtakes = 0
+  const observer = {
+    ...hooks,
+    warn(_: string, id: string, phase: string) { warnings.push(phase + ':' + id) },
+    watch(_: string, __: string, ___: string, delivery: Promise<string | undefined>) {
+      void delivery.then(rt => receipts.push(rt))
+    },
+  }
+  const cmd: Cmd = async args => {
+    if (args[0] === 'submit') {
+      if (outstanding) overtakes++
+      admitted.push(args[3])
+      if (admitted.length === 1) return reply(args[3], 'review', 0, 'native-unconfirmed')
+      outstanding = args[3]
+      step = 0
+      return reply(outstanding, 'queued')
+    }
+    const id = args[1]
+    if (args.includes('--release')) released.push(id)
+    else if (id === admitted[0]) {
+      checks++
+      if (!resolveReview) return reply(id, 'review')
+    } else {
+      if (id !== outstanding) overtakes++
+      if (!step++) return reply(id, 'sending')
+      outstanding = ''
+    }
+    return reply(id, 'delivered')
+  }
+  let q = await open(path, cmd, 0, observer, 512)
+  q.save(input)
+  await q.tick()
+  const save = (n: number) => q.save({ ...input, source: '7:42:' + (123 + n), updateId: 123 + n })
+  for (let i = 1; i <= 6; i++) save(i)
+  q.close()
+  q = await open(path, cmd, 1, observer, 512)
+  expect(save(7)).toBe(true)
+  expect(save(0)).toBe(false)
+  const expected = snapshot(path).map((r,i) => i ? 'v2:' + (i+1) + ':' + r.id : r.id)
+  await advance(q, 60)
+  expect(admitted).toEqual(expected)
+  expect(overtakes).toBe(0)
+  expect(checks).toBeGreaterThan(1)
+  expect(warnings).toEqual(['review:' + expected[0]])
+  expect(receipts).toEqual([undefined, ...Array(7).fill('codex')])
+  expect(released).toEqual(expected.slice(1))
+  expect(snapshot(path)[0]).toMatchObject({ phase: 'review', released: 0 })
+  resolveReview = true
+  await advance(q, 4)
+  expect(released).toEqual([...expected.slice(1), expected[0]])
+  expect(snapshot(path).every(r => r.released === 1)).toBe(true)
+  expect(receipts).toHaveLength(8)
   q.close()
 })
 
