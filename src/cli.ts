@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 import { CodexTurn, modelLabel } from './turnModel.ts'
+import { codexSelection, readSelectedCodex } from './codexBinding.ts'
 import { Capacity, ExpiredSource, hostPages, lockBudget, MEDIA_MAX, Oversized, sourceKey } from './queueStorage.ts'
 import { Submissions, submissionCommand } from './submission.ts'
 import { type ContextSize, promptSize, signature, signatureCaption, signatureSuffix, signedChunks } from './activityFooter.ts'
@@ -2549,49 +2550,53 @@ export class CodexRemaining {
 function recentRows(path: string, now: number, through: number, codex = false): any[] {
   const fd = openSync(path, 'r')
   try {
-    const end = fstatSync(fd).size
-    const start = Math.max(0, end - 512 * 1024)
-    const buf = Buffer.allocUnsafe(end - start)
-    const n = readSync(fd, buf, 0, buf.length, start)
-    const lines = buf.subarray(0, n).toString('utf8').split('\n')
-    let carry = start ? lines.shift()! : ''
-    lines.pop()
-    const rows = []
-    let fresh = false
-    for (const line of lines) {
-      try {
-        const row = JSON.parse(line)
-        const at = typeof row.timestamp === 'string' ? Date.parse(row.timestamp) : row.time
-        if (!Number.isFinite(at) || at > through) continue
-        if (now - at < 60000) { rows.push(row); fresh = true }
-        else if (codex && turnMarker(row)) rows.push(row)
-      } catch {}
-    }
-    if (!fresh) return []
-    // Long Codex turns can outlive both the sample TTL and the tail.
-    // Seek only structural records, never historic token counts or limits.
-    if (codex && start && !rows.some(turnMarker)) {
-      for (let pos = start, i = 0; pos && i < 16; i++) {
-        const size = Math.min(pos, buf.length)
-        pos -= size
-        if (readSync(fd, buf, 0, size, pos) !== size) break
-        const batch = (buf.subarray(0, size).toString('utf8') + carry).split('\n')
-        carry = batch.shift()!
-        for (const line of batch.reverse()) {
-          if (!/turn_context|task_started|task_complete|turn_aborted/.test(line)) continue
-          try {
-            const row = JSON.parse(line)
-            if (turnMarker(row) && Date.parse(row.timestamp) <= through) {
-              rows.unshift(row)
-              return rows
-            }
-          } catch {}
-        }
-        if (carry.length > buf.length) break
-      }
-    }
-    return rows
+    return recentSlice(fd, 0, fstatSync(fd).size, now, through, codex)
   } finally { closeSync(fd) }
+}
+
+function recentSlice(fd: number, from: number, end: number, now: number, through: number, codex: boolean): any[] {
+  const start = Math.max(from, end - 512 * 1024)
+  const buf = Buffer.allocUnsafe(end - start)
+  const n = readSync(fd, buf, 0, buf.length, start)
+  if (n !== buf.length) return []
+  const lines = buf.subarray(0, n).toString('utf8').split('\n')
+  let carry = start > from ? lines.shift()! : ''
+  lines.pop()
+  const rows = []
+  let fresh = false
+  for (const line of lines) {
+    try {
+      const row = JSON.parse(line)
+      const at = typeof row.timestamp === 'string' ? Date.parse(row.timestamp) : row.time
+      if (!Number.isFinite(at) || at > through) continue
+      if (now - at < 60000) { rows.push(row); fresh = true }
+      else if (codex && turnMarker(row)) rows.push(row)
+    } catch {}
+  }
+  if (!fresh) return []
+  // Long Codex turns can outlive both the sample TTL and the tail.
+  // Seek only structural records, never historic token counts or limits.
+  if (codex && start > from && !rows.some(turnMarker)) {
+    for (let pos = start, i = 0; pos > from && i < 16; i++) {
+      const size = Math.min(pos - from, buf.length)
+      pos -= size
+      if (readSync(fd, buf, 0, size, pos) !== size) break
+      const batch = (buf.subarray(0, size).toString('utf8') + carry).split('\n')
+      carry = pos > from ? batch.shift()! : ''
+      for (const line of batch.reverse()) {
+        if (!/turn_context|task_started|task_complete|turn_aborted/.test(line)) continue
+        try {
+          const row = JSON.parse(line)
+          if (turnMarker(row) && Date.parse(row.timestamp) <= through) {
+            rows.unshift(row)
+            return rows
+          }
+        } catch {}
+      }
+      if (carry.length > buf.length) break
+    }
+  }
+  return rows
 }
 
 function turnMarker(row: any) {
@@ -2601,13 +2606,28 @@ function turnMarker(row: any) {
 
 // No inbound watcher is required. The envelope names the runtime, never
 // infer it from a default or from whichever process touched a log last.
-export function senderSummary(target: PeerRecord, runtime: string, now: number, through = now): string {
+export async function senderSummary(target: PeerRecord, runtime: string, now: number, through = now, sent = through): Promise<string> {
   const label = runtimeLabel(runtime)
   if (!target.cwd || through > now || now - through >= 60000) return label
   let tokens: ContextSize | null = null
   let model = ''
   let limits = ''
   if (runtime === 'codex') {
+    const selected = codexSelection(iapeerRoot(), target.personality)
+    if (selected !== undefined) {
+      if (!selected) return label
+      // Wire ts has second precision. Never extend a queued send's sample
+      // window beyond that second or the actual local receipt.
+      const cutoff = Math.min(through, sent + 999)
+      const started = performance.now()
+      const summary = await readSelectedCodex(iapeerRoot(), target, selected, Math.min(sent, through), (fd, from, end) => {
+        const at = now + (performance.now() - started)
+        const usage = CodexRemaining.snapshot(recentSlice(fd, from, end, at, cutoff, true), target.cwd)
+        // The observed prefix can still end in the preceding turn.
+        return usage.turn.completed ? label : signature(label, usage.turn.model, usage.context, usage.render(at))
+      })
+      return summary ?? label
+    }
     const paths: string[] = []
     for (const candidate of codexCandidates(now - 60000)) {
       try {
@@ -3044,6 +3064,9 @@ async function watchPeerTurn(
     },
     prepare(runtime, budget) {
       if (muted || runtime !== 'codex' || runtime !== rt || maintenance || process.env.TELEGRAM_DRAFT_FOOTER === '0') return
+      // A watcher follows activity by cwd. A managed sender (even a resumed
+      // CLI root) must instead use the supervisor-bounded snapshot below.
+      if (codexSelection(iapeerRoot(), target.personality) !== undefined) return
       const now = Date.now()
       const source = reader?.remaining
       const initialTokens = source?.context ?? null
@@ -3084,6 +3107,10 @@ async function watchPeerTurn(
           const nextTokens = tokens ?? current.context
           const nextLimits = limits && tokens === nextTokens ? limits : current.render(Date.now())
           if (tokens === nextTokens && limits === nextLimits && model === nextModel) return
+          if (codexSelection(iapeerRoot(), target.personality) !== undefined) {
+            pending.delete(refresh)
+            return
+          }
           model = nextModel
           tokens = nextTokens
           limits = nextLimits
@@ -5072,7 +5099,7 @@ async function sendOutboundToTelegram(ctx: RuntimeContext, envelope: IapEnvelope
       if (watched) footer = watched
       if (!stale && (!current || temporary) && (!watched || watched.summary === runtimeLabel(runtime)) &&
           (runtime !== 'claude' || !directory.peers.some(p => p.personality !== source.personality && p.cwd === source.cwd))) {
-        const snapshot = senderSummary(source, runtime, now, receivedAt)
+        const snapshot = await senderSummary(source, runtime, now, receivedAt, Number.isFinite(dispatched) ? dispatched : receivedAt)
         if (snapshot !== runtimeLabel(runtime)) footer = { summary: snapshot }
       }
     } catch { logActivity('temporary.footer.error') }

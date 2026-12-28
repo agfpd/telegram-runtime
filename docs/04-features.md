@@ -39,11 +39,15 @@ A single rule separates the answer from the signature. Missing fields and empty 
 
 ```
 ────────
-Codex · sample-6 · medium
+Codex · sample-6
 44k/258k · 7d 23% ↻ 22.12 09:10
 ```
 
-The runtime comes from the envelope. Prompt size is rounded to the nearest thousand. Only a valid Codex window in the same measurement adds a denominator. Model identifiers come from Codex turn_context or the native Claude Code / OpenCode assistant record. Only Codex supplies a verified reasoning effort; missing fields are omitted. A matched Codex reply can gain missing fields by an edit if samples arrive late in that turn. Outside that watcher, the bridge reads a bounded tail of the sender’s native journal, using samples less than 60 seconds old at send time, no later than envelope receipt. Codex requires matching CLI metadata, working directory and personality; Claude Code requires a unique working directory and session; OpenCode requires the peer, launch and session. Unavailable or ambiguous metrics are omitted. Reported Codex 5-hour and weekly balances are shown only before reset and for samples under 60 seconds old. Reset times are in Moscow time: `↻ HH:mm` today, otherwise `↻ DD.MM HH:mm`.
+The runtime comes from the envelope. Prompt size is rounded to the nearest thousand. Only a valid Codex window in the same measurement adds a denominator. Model identifiers come from Codex turn_context or the native Claude Code / OpenCode assistant record. Missing or ambiguous fields are omitted.
+
+For a supervised remote Codex terminal the bridge uses only the active parent selected by the supervisor (iapeer docs/30, bindings v1). It checks the live processes, thread, directory and file identity and reads only the witnessed interval. A `vscode` source alone is never sufficient. The signature shows the model without effort. If the binding is missing, stale or inconsistent, the bridge keeps just `Codex` rather than trying another session. Embedded CLI sessions without a binding still use CLI metadata, working directory and personality; these can show verified effort and a matched reply can gain late samples by an edit in the same turn.
+
+Snapshot signatures use a bounded tail of the sender’s native journal, using samples less than 60 seconds old at send time, no later than envelope receipt. Claude Code requires a unique working directory and session; OpenCode requires the peer, launch and session. Reported Codex 5-hour and weekly balances are shown only before reset and for samples under 60 seconds old. Reset times are in Moscow time: `↻ HH:mm` today, otherwise `↻ DD.MM HH:mm`.
 
 Cleanup is best effort. Restart retries signed temporary IDs for the same bot/chat; lost send receipts, crashes before journaling or denied deletion can leave a status behind. Matching uses the latest watcher, not a request ID: a reply dispatched after another inbound can belong to either request.
 

@@ -5,21 +5,29 @@ import { closeSync, openSync, readSync } from 'node:fs'
 export function transcriptHeader(path: string): any {
   const fd = openSync(path, 'r')
   try {
-    const chunks: Buffer[] = []
-    for (let offset = 0; offset < 1024 * 1024;) {
-      const buf = Buffer.allocUnsafe(64 * 1024)
-      const n = readSync(fd, buf, 0, buf.length, offset)
-      if (!n) break
-      const chunk = buf.subarray(0, n)
-      const lf = chunk.indexOf(10)
-      chunks.push(lf < 0 ? chunk : chunk.subarray(0, lf))
-      if (lf >= 0) break
-      offset += n
-    }
-    return JSON.parse(Buffer.concat(chunks).toString('utf8'))
+    return readTranscriptHeader(fd)
   } finally {
     closeSync(fd)
   }
+}
+
+// A supervised reader must check the header on the very same descriptor
+// as the samples, without reading past the witnessed prefix.
+export function readTranscriptHeader(fd: number, end = Infinity): any {
+  const chunks: Buffer[] = []
+  const limit = Math.min(end, 1024 * 1024)
+  for (let offset = 0; offset < limit;) {
+    const buf = Buffer.allocUnsafe(Math.min(64 * 1024, limit - offset))
+    const n = readSync(fd, buf, 0, buf.length, offset)
+    if (!n) break
+    const chunk = buf.subarray(0, n)
+    const lf = chunk.indexOf(10)
+    chunks.push(lf < 0 ? chunk : chunk.subarray(0, lf))
+    if (lf >= 0) return JSON.parse(Buffer.concat(chunks).toString('utf8'))
+    offset += n
+  }
+  if (end !== Infinity) throw Error('Incomplete rollout header')
+  return JSON.parse(Buffer.concat(chunks).toString('utf8'))
 }
 
 function timestamp(row: any): number {

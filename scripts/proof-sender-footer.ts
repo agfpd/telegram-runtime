@@ -1,7 +1,8 @@
 // bun scripts/proof-sender-footer.ts [path-to-0.31.18]
 // Real CLI stdin, no Telegram updates, network, credentials, models or daemon.
 import assert from 'node:assert/strict'
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 
@@ -10,7 +11,7 @@ async function run(name: string, id: string, intelligence: string, before = fals
   const path = (file: string) => join(root, file)
   const put = (file: string, value: unknown) => {
     mkdirSync(dirname(path(file)), { recursive: true })
-    writeFileSync(path(file), typeof value === 'string' ? value : JSON.stringify(value))
+    writeFileSync(path(file), typeof value === 'string' ? value : JSON.stringify(value), { mode: 0o600 })
   }
   const source = { personality: 'sender', intelligence: 'artificial', runtime: 'codex', cwd: path('sender'),
     runtimes: ['codex','claude','opencode'], interfaces: { telegram: { bot_username: 'proof_bot' } } }
@@ -88,6 +89,77 @@ async function run(name: string, id: string, intelligence: string, before = fals
     put(rollout, header('sender') + usage(123))
     put('.codex/sessions/rollout-two.jsonl', header('sender') + usage(456))
     await send('codex','Ambiguous','Codex')
+    if (!before) {
+      // Simulate a remote TUI resuming a root. Give the supervisor, owner
+      // and TUI real, distinct start tokens from this fixture only.
+      const owner = Bun.spawn(['/bin/sleep', '60'])
+      try {
+        const token = (pid: number) => execFileSync('/bin/ps', ['-o', 'lstart=', '-p', String(pid)],
+          { encoding: 'utf8', env: { LC_ALL: 'C' } }).trim()
+        const identity = 'codex-sender', dir = 'iap/state/supervisor/'
+        const ledger = dir + 'dialog/' + identity + '/bindings.json'
+        const generation = crypto.randomUUID(), epoch = crypto.randomUUID()
+        const threadId = crypto.randomUUID(), child = crypto.randomUUID()
+        const file = (id: string) => '.codex/sessions/rollout-' + id + '.jsonl'
+        const meta = { ...JSON.parse(header('sender')).payload, source: 'vscode', originator: 'codex-tui',
+          thread_source: 'user', id: threadId, session_id: threadId }
+        mkdirSync(source.cwd, { recursive: true })
+        const startedAt = Date.now()
+        const prior = JSON.stringify({ type: 'session_meta', payload: meta }) + '\n' + turn('a', 'earlier')
+        // Force the turn_context lookup to walk back past the 512 KiB tail.
+        const padding = (JSON.stringify({ type: 'response_item', timestamp: stamp(), payload:
+          { type: 'custom_tool_call_output', output: 'x'.repeat(65536) } }) + '\n').repeat(9)
+        const metrics = usage(190023, 0, 258400)
+        const prefix = prior + turn('b', 'managed', 'medium') + padding + metrics
+        put(file(threadId), prefix + usage(230456, 0, 258400))
+        const st = statSync(path(file(threadId)))
+        const binding = { identity, peer: source.personality, generation, epoch, threadId, cwd: source.cwd,
+          path: path(file(threadId)), fileKey: st.dev + ':' + st.ino, startedAt,
+          hostToken: 'host:' + process.pid + ' ' + token(process.pid),
+          ownerPid: owner.pid, ownerToken: token(owner.pid), tuiPid: proc.pid, tuiToken: token(proc.pid),
+          from: Buffer.byteLength(prior), observedTo: Buffer.byteLength(prefix) }
+        const bind = (interval: typeof binding) => put(ledger, { version: 1, identity, generation, active: epoch, intervals: [interval] })
+        put(dir + identity + '.serve.json', { env: { PEER_IDENTITY: identity, PEER_RUNTIME: 'codex', IAPEER_CODEX_DIALOG: '1' } })
+        put(dir + identity + '.pid', binding.hostToken.slice('host:'.length) + '\n')
+        bind(binding)
+        // A fresher child shares the session ID. Leave exactly one CLI
+        // match too, so an accidental legacy fallback would be visible.
+        put(file(child), JSON.stringify({ type: 'session_meta', payload: { ...meta, id: child, parent_thread_id: threadId,
+          thread_source: 'subagent', source: { subagent: { thread_spawn: { parent_thread_id: threadId } } } } }) +
+          '\n' + turn('c', 'child') + usage(52111))
+        rmSync(path('.codex/sessions/rollout-two.jsonl'))
+        put(rollout, header('sender') + turn('d', 'competing') + usage(165000))
+        const summary = 'Codex · managed\n190k/258k · ' + limits.slice(1)
+        await send('codex', 'Managed', summary)
+        // Nothing before the current epoch is eligible, not even a model.
+        bind({ ...binding, from: binding.observedTo - Buffer.byteLength(metrics + padding) })
+        await send('codex', 'Isolated', 'Codex\n190k/258k · ' + limits.slice(1))
+        for (const [label, change] of Object.entries({
+          Replaced: { fileKey: '0:0' }, WrongEpoch: { epoch: crypto.randomUUID() },
+          StaleHost: { ownerToken: 'stale' }, Switched: { startedAt: Date.now() + 60000 },
+          Partial: { observedTo: binding.observedTo - 1 },
+        })) {
+          bind({ ...binding, ...change })
+          await send('codex', label, label === 'Partial' ? 'Codex · managed' : 'Codex')
+        }
+        bind(binding)
+        // Equal-length header changes keep the inode and byte fences intact.
+        put(file(threadId), prefix.replace('"codex-tui"', '"editor-ui"'))
+        await send('codex', 'Editor', 'Codex')
+        put(file(threadId), prefix.replace('"vscode"', '"cli"   '))
+        await send('codex', 'ResumedCLI', summary)
+        const closed = prefix + JSON.stringify({ type: 'event_msg', timestamp: stamp(),
+          payload: { type: 'task_complete', turn_id: 'b' } }) + '\n'
+        put(file(threadId), closed)
+        bind({ ...binding, observedTo: Buffer.byteLength(closed) })
+        await send('codex', 'Completed', 'Codex')
+        rmSync(path(ledger))
+        await send('codex', 'Missing', 'Codex')
+      } finally {
+        owner.kill()
+        await owner.exited
+      }
+    }
     const project = source.cwd.replace(/[^a-zA-Z0-9]/g, '-')
     put('.claude/projects/' + project + '/active.jsonl', JSON.stringify({type:'assistant', cwd:source.cwd,
       sessionId:'active',timestamp:stamp(),message:{model:"sample-claude",usage:{input_tokens:42,cache_read_input_tokens:1000}}})+'\n')

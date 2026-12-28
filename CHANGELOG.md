@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Granular history begins at the initial public release (0.16.5); earlier work
 predates the public repository.
 
+## [0.31.25] - 2026-12-28
+
+- Restore the model, context and available limit windows in signatures from supervised Codex terminals. Read only the live supervisor's selected parent and witnessed bytes. A missing or conflicting binding leaves the runtime label alone. No profile or submission v2 migration.
+
 ## [0.31.24] - 2026-12-23
 
 - Keep a disputed submission under review without blocking later messages to that peer, including existing backlog. Requires the matching core scheduling fix for end-to-end progress; no submission v2 migration.

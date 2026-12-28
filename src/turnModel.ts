@@ -11,9 +11,11 @@ export function modelLabel(model: unknown, effort?: unknown): string {
 // user message. A second user message may steer the SAME Codex turn.
 export class CodexTurn {
   label = ''
+  model = ''
   private id?: string
   private started?: string
   private complete = false
+  get completed() { return this.complete }
   revision = 0
 
   constructor(private cwd?: string) {}
@@ -23,6 +25,7 @@ export class CodexTurn {
     this.started = undefined
     this.complete = false
     this.label = ''
+    this.model = ''
     this.revision++
   }
 
@@ -53,6 +56,7 @@ export class CodexTurn {
     this.started = started
     this.id = valid ? id : started
     this.label = next
+    this.model = valid ? modelLabel(p.model) : ''
     return changed
   }
 }

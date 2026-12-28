@@ -21,8 +21,8 @@ test('outbound CLI signs for arbitrary natural Telegram recipients only', async 
   const p = Bun.spawn([process.execPath, 'scripts/proof-sender-footer.ts'], { stdout: 'pipe', stderr: 'pipe' })
   const [code, output, errors] = await Promise.all([p.exited, new Response(p.stdout).text(), new Response(p.stderr).text()])
   if (code !== 0) throw Error(errors)
-  expect(output).toContain('river natural 202 6 OK')
-  expect(output).toContain('machine artificial 303 6 OK')
+  expect(output).toContain('river natural 202 17 OK')
+  expect(output).toContain('machine artificial 303 17 OK')
 }, 30000)
 
 test('plain URL expansion preserves payload and signs each retry chunk', async () => {
